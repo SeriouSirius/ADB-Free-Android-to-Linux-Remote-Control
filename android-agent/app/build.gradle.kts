@@ -39,9 +39,9 @@ android {
 
     sourceSets {
         getByName("main") {
-            proto {
-                srcDir("../../proto")
-            }
+            ((this as org.gradle.api.plugins.ExtensionAware).extensions.getByName("proto")
+                as org.gradle.api.file.SourceDirectorySet)
+                .srcDir("../../proto")
         }
     }
 }
