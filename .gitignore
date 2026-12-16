@@ -1,1 +1,16 @@
 SKILL.md
+
+# Rust
+linux-client/target/
+
+# Android / Gradle
+android-agent/.gradle/
+android-agent/build/
+android-agent/app/build/
+android-agent/local.properties
+android-agent/.idea/
+*.iml
+*.apk
+*.aab
+*.keystore
+*.jks

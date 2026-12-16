@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Android Remote Agent</string>
+    <string name="accessibility_service_label">Android Remote Input Service</string>
+    <string name="accessibility_service_description">Allows the connected Linux desktop client to inject touch gestures, text input, and navigation actions without ADB.</string>
+    <string name="notification_channel_name">Remote Control Session</string>
+    <string name="notification_title">Remote Screen Sharing Active</string>
+    <string name="notification_action_stop">Stop</string>
+</resources>

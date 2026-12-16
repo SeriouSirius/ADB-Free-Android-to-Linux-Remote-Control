@@ -1,0 +1,95 @@
+syntax = "proto3";
+
+package remote.v1;
+
+option java_package = "com.androidlinuxremote.agent.proto";
+option java_multiple_files = true;
+
+message Envelope {
+  oneof payload {
+    Handshake      handshake        = 1;
+    TouchEvent     touch            = 2;
+    KeyEvent       key              = 3;
+    TextInput      text             = 4;
+    GlobalAction   global_action    = 5;
+    ClipboardSync  clipboard_sync   = 6;
+    ClipboardAck   clipboard_ack    = 7;
+    DisplayMetrics display_metrics  = 8;
+    StreamControl  stream_control   = 9;
+  }
+}
+
+message Handshake {
+  uint32 protocol_version = 1;
+  string device_name      = 2;
+  uint32 video_width      = 3;
+  uint32 video_height     = 4;
+  uint32 rotation_deg     = 5;
+  string codec            = 6; // "h264" or "h265"
+}
+
+message TouchEvent {
+  enum Action {
+    DOWN   = 0;
+    MOVE   = 1;
+    UP     = 2;
+    CANCEL = 3;
+  }
+
+  Action action     = 1;
+  uint32 pointer_id = 2;
+  float  x          = 3; // Normalized 0.0..1.0
+  float  y          = 4; // Normalized 0.0..1.0
+  float  pressure   = 5;
+}
+
+message KeyEvent {
+  enum Action {
+    DOWN = 0;
+    UP   = 1;
+  }
+
+  Action action          = 1;
+  uint32 android_keycode = 2;
+  uint32 meta_state      = 3;
+}
+
+message TextInput {
+  string text = 1;
+}
+
+message GlobalAction {
+  enum Type {
+    BACK          = 0;
+    HOME          = 1;
+    RECENTS       = 2;
+    NOTIFICATIONS = 3;
+    POWER_DIALOG  = 4;
+    LOCK_SCREEN   = 5;
+  }
+
+  Type type = 1;
+}
+
+message ClipboardSync {
+  uint64 sequence_id = 1;
+  string mime_type   = 2;
+  bytes  data        = 3;
+  bool   auto_paste  = 4;
+}
+
+message ClipboardAck {
+  uint64 sequence_id = 1;
+}
+
+message DisplayMetrics {
+  uint32 width        = 1;
+  uint32 height       = 2;
+  uint32 rotation_deg = 3;
+}
+
+message StreamControl {
+  uint32 target_bitrate_bps = 1;
+  uint32 max_fps            = 2;
+  bool   request_keyframe   = 3;
+}
