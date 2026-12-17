@@ -23,14 +23,30 @@ data class EncoderConfig(
     val width: Int,
     val height: Int,
     val densityDpi: Int,
-    val bitrateBps: Int = 6_000_000,
+    val bitrateBps: Int = 16_000_000,
     val fps: Int = 60,
     val iFrameIntervalSec: Int = 2,
+    /** Optional cap on the shorter edge; `0` preserves full native resolution. */
+    val maxShortEdge: Int = 0,
 ) {
-    /** H.264 hardware encoders require even dimensions. */
-    val alignedWidth: Int get() = (width and 1.inv()).coerceAtLeast(2)
-    val alignedHeight: Int get() = (height and 1.inv()).coerceAtLeast(2)
+    private val scale: Double
+        get() {
+            if (maxShortEdge <= 0) return 1.0
+            val shortEdge = minOf(width, height).coerceAtLeast(1)
+            return if (shortEdge > maxShortEdge) maxShortEdge.toDouble() / shortEdge else 1.0
+        }
+
+    val alignedWidth: Int
+        get() = ((width * scale).toInt() and 1.inv()).coerceAtLeast(2)
+
+    val alignedHeight: Int
+        get() = ((height * scale).toInt() and 1.inv()).coerceAtLeast(2)
 }
+
+data class EncodedSize(
+    val width: Int,
+    val height: Int,
+)
 
 /**
  * Captures the Android screen via [MediaProjection] + [VirtualDisplay] and encodes
@@ -54,47 +70,72 @@ class ScreenEncoder(
     var currentConfig: EncoderConfig? = null
         private set
 
-    fun start(config: EncoderConfig) {
-        stop()
+    @Volatile
+    var activeEncodedSize: EncodedSize? = null
+        private set
+
+    /**
+     * Stops any previous encoder, configures [MediaCodec] at the highest supported resolution
+     * up to [config] (native by default), invokes [onBeforeStart] with the exact encoded dimensions
+     * (so `Handshake` / `DisplayMetrics` is sent cleanly before new frames), and starts streaming.
+     */
+    suspend fun start(
+        config: EncoderConfig,
+        onBeforeStart: (suspend (EncodedSize) -> Unit)? = null,
+    ): EncodedSize {
+        stopEncoderOnly()
         currentConfig = config
 
-        val width = config.alignedWidth
-        val height = config.alignedHeight
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val size = fitToEncoderCapabilities(codec, config.alignedWidth, config.alignedHeight)
+        val effectiveDpi = if (config.width > 0) {
+            (config.densityDpi * size.width / config.width).coerceAtLeast(120)
+        } else {
+            config.densityDpi
+        }
 
-        configureCodecWithLowLatencyFallback(codec, width, height, config)
+        configureCodecWithFallback(codec, size.width, size.height, config)
         val surface = codec.createInputSurface()
+
+        // Emit Handshake / DisplayMetrics after the old encoder is stopped and before new frames flow.
+        onBeforeStart?.invoke(size)
+
         codec.start()
 
-        val display = mediaProjection.createVirtualDisplay(
-            VIRTUAL_DISPLAY_NAME,
-            width,
-            height,
-            config.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            surface,
-            null,
-            null,
-        )
+        // On Android 14+ (API 34+), reuse the existing VirtualDisplay across rotations and client
+        // reconnects (creating a second VirtualDisplay on the same MediaProjection token can fail).
+        // On Android <= 13 (API < 34), recreate the VirtualDisplay cleanly to avoid OEM resize quirks.
+        val existingDisplay = virtualDisplay
+        if (existingDisplay != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            existingDisplay.resize(size.width, size.height, effectiveDpi)
+            existingDisplay.surface = surface
+        } else {
+            runCatching { existingDisplay?.release() }
+            virtualDisplay = mediaProjection.createVirtualDisplay(
+                VIRTUAL_DISPLAY_NAME,
+                size.width,
+                size.height,
+                effectiveDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                surface,
+                null,
+                null,
+            )
+        }
 
         mediaCodec = codec
         inputSurface = surface
-        virtualDisplay = display
+        activeEncodedSize = size
         running.set(true)
 
         drainJob = scope.launch(Dispatchers.IO) {
             drainOutputLoop(codec)
         }
-        Log.i(TAG, "Started H.264 ScreenEncoder ${width}x${height} @ ${config.fps}fps, ${config.bitrateBps}bps")
-    }
-
-    /**
-     * Tears down and recreates the VirtualDisplay and MediaCodec with updated dimensions
-     * (e.g., on screen rotation). Fresh SPS/PPS config packets are emitted automatically.
-     */
-    fun reconfigure(newConfig: EncoderConfig) {
-        Log.i(TAG, "Reconfiguring ScreenEncoder to ${newConfig.alignedWidth}x${newConfig.alignedHeight}")
-        start(newConfig)
+        Log.i(
+            TAG,
+            "Started H.264 ScreenEncoder ${size.width}x${size.height} (native ${config.width}x${config.height}) @ ${config.fps}fps, ${config.bitrateBps}bps",
+        )
+        return size
     }
 
     fun requestKeyframe() {
@@ -112,7 +153,7 @@ class ScreenEncoder(
 
     fun updateBitrate(bitrateBps: Int) {
         val codec = mediaCodec ?: return
-        val clamped = bitrateBps.coerceIn(200_000, 20_000_000)
+        val clamped = bitrateBps.coerceIn(200_000, 40_000_000)
         currentConfig = currentConfig?.copy(bitrateBps = clamped)
         runCatching {
             val params = Bundle().apply {
@@ -125,13 +166,13 @@ class ScreenEncoder(
         }
     }
 
-    fun stop() {
+    /** Stops encoding while keeping the VirtualDisplay alive for fast client reconnect / rotation. */
+    fun stopEncoderOnly() {
         running.set(false)
         drainJob?.cancel()
         drainJob = null
 
-        runCatching { virtualDisplay?.release() }
-        virtualDisplay = null
+        runCatching { virtualDisplay?.surface = null }
 
         runCatching { mediaCodec?.stop() }
         runCatching { mediaCodec?.release() }
@@ -139,6 +180,58 @@ class ScreenEncoder(
 
         runCatching { inputSurface?.release() }
         inputSurface = null
+        activeEncodedSize = null
+    }
+
+    /** Releases MediaCodec, Surface, and the VirtualDisplay when the service stops. */
+    fun release() {
+        stopEncoderOnly()
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+    }
+
+    private fun fitToEncoderCapabilities(
+        codec: MediaCodec,
+        requestedWidth: Int,
+        requestedHeight: Int,
+    ): EncodedSize {
+        val caps = runCatching {
+            codec.codecInfo
+                .getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                .videoCapabilities
+        }.getOrNull() ?: return EncodedSize(requestedWidth, requestedHeight)
+
+        val wAlign = caps.widthAlignment.coerceAtLeast(2)
+        val hAlign = caps.heightAlignment.coerceAtLeast(2)
+
+        fun alignDown(value: Int, alignment: Int): Int =
+            ((value / alignment) * alignment).coerceAtLeast(alignment)
+
+        var w = alignDown(requestedWidth, wAlign)
+        var h = alignDown(requestedHeight, hAlign)
+        if (caps.isSizeSupported(w, h)) {
+            return EncodedSize(w, h)
+        }
+
+        // Proportionally step down only when the hardware H.264 encoder does not support native size.
+        var factor = 0.9
+        while (factor >= 0.25) {
+            w = alignDown((requestedWidth * factor).toInt(), wAlign)
+            h = alignDown((requestedHeight * factor).toInt(), hAlign)
+            if (caps.isSizeSupported(w, h)) {
+                Log.w(
+                    TAG,
+                    "Encoder does not support ${requestedWidth}x${requestedHeight}; scaled to ${w}x${h}",
+                )
+                return EncodedSize(w, h)
+            }
+            factor -= 0.05
+        }
+
+        val fallbackW = alignDown(minOf(requestedWidth, caps.supportedWidths.upper), wAlign)
+        val fallbackH = alignDown(minOf(requestedHeight, caps.supportedHeights.upper), hAlign)
+        Log.w(TAG, "Using clamped encoder bounds ${fallbackW}x${fallbackH}")
+        return EncodedSize(fallbackW, fallbackH)
     }
 
     private fun createBaseFormat(
@@ -154,13 +247,28 @@ class ScreenEncoder(
         setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
     }
 
-    private fun configureCodecWithLowLatencyFallback(
+    private fun configureCodecWithFallback(
         codec: MediaCodec,
         width: Int,
         height: Int,
         config: EncoderConfig,
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // Try low-latency + VBR first for sharp UI text and minimal frame delay.
+            try {
+                val fmt = createBaseFormat(width, height, config).apply {
+                    setInteger(MediaFormat.KEY_LATENCY, 1)
+                    setInteger(
+                        MediaFormat.KEY_BITRATE_MODE,
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                    )
+                }
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "Device rejected KEY_LATENCY/VBR; trying KEY_LATENCY only", e)
+            }
+
             try {
                 val lowLatencyFormat = createBaseFormat(width, height, config).apply {
                     setInteger(MediaFormat.KEY_LATENCY, 1)

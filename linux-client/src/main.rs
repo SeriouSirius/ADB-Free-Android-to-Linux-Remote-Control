@@ -30,7 +30,7 @@ struct Args {
     port: u16,
 
     /// Requested target video bitrate in bits per second.
-    #[arg(long, default_value_t = 6_000_000)]
+    #[arg(long, default_value_t = 16_000_000)]
     bitrate: u32,
 
     /// Requested maximum video frame rate.

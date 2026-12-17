@@ -80,6 +80,11 @@ pub fn run_viewer(
     frame_rx: Receiver<DecodedFrame>,
     ui_rx: Receiver<UiNotification>,
 ) -> Result<(), String> {
+    // Enable linear/anisotropic texture filtering (default "0" is nearest-neighbor, which blurs/jags small UI text).
+    if !sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "2") {
+        let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "1");
+    }
+
     let sdl_context = sdl2::init()?;
     let video_subsystem = sdl_context.video()?;
 
@@ -163,7 +168,14 @@ pub fn run_viewer(
                     win_event: WindowEvent::Resized(w, h),
                     ..
                 } => {
-                    debug!(w, h, "SDL2 window resized");
+                    let drawable = canvas.output_size().unwrap_or((w as u32, h as u32));
+                    debug!(
+                        logical_w = w,
+                        logical_h = h,
+                        drawable_w = drawable.0,
+                        drawable_h = drawable.1,
+                        "SDL2 window resized"
+                    );
                 }
                 _ => {}
             }
@@ -174,6 +186,7 @@ pub fn run_viewer(
         while let Ok(frame) = frame_rx.try_recv() {
             latest_frame = Some(frame);
         }
+        let had_new_frame = latest_frame.is_some();
 
         if let Some(frame) = latest_frame {
             if frame.width > 0 && frame.height > 0 {
@@ -216,9 +229,11 @@ pub fn run_viewer(
 
         canvas.present();
 
-        // Avoid busy-spinning when no frames have arrived yet or VSync is disabled.
+        // Avoid busy-spinning when no new frame arrived or VSync does not block (e.g., minimized).
         if !has_frame {
             std::thread::sleep(Duration::from_millis(8));
+        } else if !had_new_frame {
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 

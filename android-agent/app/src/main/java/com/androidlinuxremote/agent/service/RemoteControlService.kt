@@ -9,6 +9,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -20,6 +21,7 @@ import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
 import android.view.Surface
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.androidlinuxremote.agent.MainActivity
 import com.androidlinuxremote.agent.R
@@ -39,9 +41,19 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicReference
+
+private data class DisplaySnapshot(
+    val width: Int,
+    val height: Int,
+    val densityDpi: Int,
+    val rotationDeg: Int,
+)
 
 /**
  * ForegroundService managing the [MediaProjection] lifecycle, display rotation detection,
@@ -50,6 +62,7 @@ import java.util.concurrent.atomic.AtomicReference
 class RemoteControlService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val encoderMutex = Mutex()
     private var mediaProjection: MediaProjection? = null
     private var screenEncoder: ScreenEncoder? = null
     private var tcpServer: TcpTransportServer? = null
@@ -58,16 +71,16 @@ class RemoteControlService : Service() {
     private val activeSendQueue = AtomicReference<PrioritySendQueue?>(null)
 
     @Volatile
-    private var currentWidth: Int = 1080
+    private var lastSystemSnapshot = DisplaySnapshot(1080, 1920, DisplayMetrics.DENSITY_DEFAULT, 0)
 
     @Volatile
-    private var currentHeight: Int = 1920
+    private var targetSnapshot = DisplaySnapshot(1080, 1920, DisplayMetrics.DENSITY_DEFAULT, 0)
 
     @Volatile
-    private var currentDensityDpi: Int = DisplayMetrics.DENSITY_DEFAULT
+    private var requestedBitrateBps: Int = 16_000_000
 
     @Volatile
-    private var currentRotationDeg: Int = 0
+    private var requestedFps: Int = 60
 
     private val displayManager by lazy {
         getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
@@ -78,6 +91,24 @@ class RemoteControlService : Service() {
             Log.i(TAG, "MediaProjection stopped by system/user")
             stopSessionAndSelf()
         }
+
+        override fun onCapturedContentResize(width: Int, height: Int) {
+            if (width <= 0 || height <= 0) return
+            val sys = readSystemDisplaySnapshot()
+            Log.i(
+                TAG,
+                "MediaProjection.onCapturedContentResize: ${width}x${height} (system=${sys.width}x${sys.height} rot=${sys.rotationDeg})",
+            )
+            applyTargetSnapshot(
+                DisplaySnapshot(
+                    width = width,
+                    height = height,
+                    densityDpi = sys.densityDpi,
+                    rotationDeg = sys.rotationDeg,
+                ),
+                source = "onCapturedContentResize",
+            )
+        }
     }
 
     private val displayListener = object : DisplayManager.DisplayListener {
@@ -85,11 +116,16 @@ class RemoteControlService : Service() {
         override fun onDisplayRemoved(displayId: Int) = Unit
         override fun onDisplayChanged(displayId: Int) {
             if (displayId != Display.DEFAULT_DISPLAY) return
-            handleDisplayMetricsChanged()
+            checkSystemDisplayChanged("onDisplayChanged")
         }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        checkSystemDisplayChanged("onConfigurationChanged")
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -191,7 +227,9 @@ class RemoteControlService : Service() {
 
         projection.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
         mediaProjection = projection
-        refreshDisplayMetrics()
+        val initial = readSystemDisplaySnapshot()
+        lastSystemSnapshot = initial
+        targetSnapshot = initial
         displayManager.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
 
         val encoder = ScreenEncoder(
@@ -218,7 +256,9 @@ class RemoteControlService : Service() {
                     } catch (e: Exception) {
                         Log.w(TAG, "Client session ended: ${e.message}")
                     } finally {
-                        encoder.stop()
+                        encoderMutex.withLock {
+                            encoder.stopEncoderOnly()
+                        }
                         transport.close()
                     }
                 }
@@ -247,41 +287,57 @@ class RemoteControlService : Service() {
             sendQueue.driveWriter(transport)
         }
 
+        // Lightweight fallback monitor in case an OEM ROM skips DisplayListener / onConfigurationChanged.
+        val rotationMonitorJob = launch(Dispatchers.Default) {
+            while (isActive) {
+                delay(500)
+                checkSystemDisplayChanged("watchdog")
+            }
+        }
+
         try {
-            refreshDisplayMetrics()
+            val snap = readSystemDisplaySnapshot()
+            lastSystemSnapshot = snap
+            targetSnapshot = snap
+
+            val initialBitrate = requestedBitrateBps.coerceAtMost(transport.capabilities.maxRecommendedBitrateBps)
+            val initialFps = requestedFps.coerceAtMost(transport.capabilities.maxRecommendedFps)
             val config = EncoderConfig(
-                width = currentWidth,
-                height = currentHeight,
-                densityDpi = currentDensityDpi,
-                bitrateBps = transport.capabilities.maxRecommendedBitrateBps.coerceAtMost(6_000_000),
-                fps = transport.capabilities.maxRecommendedFps,
+                width = snap.width,
+                height = snap.height,
+                densityDpi = snap.densityDpi,
+                bitrateBps = initialBitrate,
+                fps = initialFps,
             )
 
-            // Send server Handshake describing the display & codec.
-            val handshake = Envelope.newBuilder()
-                .setHandshake(
-                    Handshake.newBuilder()
-                        .setProtocolVersion(ProtocolConstants.PROTOCOL_VERSION)
-                        .setDeviceName("${Build.MANUFACTURER} ${Build.MODEL}".trim())
-                        .setVideoWidth(config.alignedWidth)
-                        .setVideoHeight(config.alignedHeight)
-                        .setRotationDeg(currentRotationDeg)
-                        .setCodec("h264")
+            // Configure encoder at native resolution and emit Handshake with exact encoded dimensions
+            // before any H.264 frames begin flowing.
+            encoderMutex.withLock {
+                encoder.start(config) { encodedSize ->
+                    val handshake = Envelope.newBuilder()
+                        .setHandshake(
+                            Handshake.newBuilder()
+                                .setProtocolVersion(ProtocolConstants.PROTOCOL_VERSION)
+                                .setDeviceName("${Build.MANUFACTURER} ${Build.MODEL} (v0.1.2 api=${Build.VERSION.SDK_INT})".trim())
+                                .setVideoWidth(encodedSize.width)
+                                .setVideoHeight(encodedSize.height)
+                                .setRotationDeg(snap.rotationDeg)
+                                .setCodec("h264")
+                                .build()
+                        )
                         .build()
-                )
-                .build()
-            sendQueue.enqueueControl(Frame.fromEnvelope(handshake))
-
-            // Start H.264 capture/encoder pipeline.
-            encoder.start(config)
+                    sendQueue.enqueueControl(Frame.fromEnvelope(handshake))
+                }
+            }
 
             // Read incoming frames from Linux client until disconnect.
             while (isActive) {
                 val frame = transport.readFrame()
-                handleIncomingFrame(frame, sendQueue, encoder)
+                handleIncomingFrame(frame, sendQueue, encoder, transport)
             }
         } finally {
             activeSendQueue.compareAndSet(sendQueue, null)
+            rotationMonitorJob.cancel()
             sendQueue.close()
             writerJob.cancel()
         }
@@ -291,6 +347,7 @@ class RemoteControlService : Service() {
         frame: Frame,
         sendQueue: PrioritySendQueue,
         encoder: ScreenEncoder,
+        transport: TcpSocketTransport,
     ) {
         when (frame.channel) {
             ProtocolConstants.CHANNEL_PING_PONG -> {
@@ -310,7 +367,13 @@ class RemoteControlService : Service() {
                     Envelope.PayloadCase.STREAM_CONTROL -> {
                         val sc = envelope.streamControl
                         if (sc.targetBitrateBps > 0) {
-                            encoder.updateBitrate(sc.targetBitrateBps)
+                            requestedBitrateBps = sc.targetBitrateBps.coerceAtMost(
+                                transport.capabilities.maxRecommendedBitrateBps
+                            )
+                            encoder.updateBitrate(requestedBitrateBps)
+                        }
+                        if (sc.maxFps > 0) {
+                            requestedFps = sc.maxFps.coerceAtMost(transport.capabilities.maxRecommendedFps)
                         }
                         if (sc.requestKeyframe) {
                             encoder.requestKeyframe()
@@ -338,56 +401,105 @@ class RemoteControlService : Service() {
         }
     }
 
-    private fun handleDisplayMetricsChanged() {
-        val oldW = currentWidth
-        val oldH = currentHeight
-        val oldRot = currentRotationDeg
-        refreshDisplayMetrics()
-
-        if (currentWidth == oldW && currentHeight == oldH && currentRotationDeg == oldRot) {
+    private fun checkSystemDisplayChanged(source: String) {
+        val current = readSystemDisplaySnapshot()
+        val prev = lastSystemSnapshot
+        if (current.width == prev.width &&
+            current.height == prev.height &&
+            current.rotationDeg == prev.rotationDeg
+        ) {
             return
         }
+        lastSystemSnapshot = current
+        applyTargetSnapshot(current, source)
+    }
 
-        Log.i(TAG, "Display changed: ${currentWidth}x${currentHeight} rot=$currentRotationDeg")
-        val encoder = screenEncoder ?: return
-        val prevCfg = encoder.currentConfig ?: return
-        val updatedCfg = prevCfg.copy(
-            width = currentWidth,
-            height = currentHeight,
-            densityDpi = currentDensityDpi,
+    private fun applyTargetSnapshot(snapshot: DisplaySnapshot, source: String) {
+        val prevTarget = targetSnapshot
+        if (snapshot.width == prevTarget.width &&
+            snapshot.height == prevTarget.height &&
+            snapshot.rotationDeg == prevTarget.rotationDeg
+        ) {
+            return
+        }
+        targetSnapshot = snapshot
+        Log.i(
+            TAG,
+            "Display changed ($source): ${snapshot.width}x${snapshot.height} rot=${snapshot.rotationDeg}",
         )
 
         serviceScope.launch(Dispatchers.IO) {
-            val metricsEnv = Envelope.newBuilder()
-                .setDisplayMetrics(
-                    ProtoDisplayMetrics.newBuilder()
-                        .setWidth(updatedCfg.alignedWidth)
-                        .setHeight(updatedCfg.alignedHeight)
-                        .setRotationDeg(currentRotationDeg)
-                        .build()
+            encoderMutex.withLock {
+                val encoder = screenEncoder ?: return@withLock
+                val queue = activeSendQueue.get() ?: return@withLock
+                val latest = targetSnapshot
+                val prevCfg = encoder.currentConfig ?: return@withLock
+                if (prevCfg.width == latest.width && prevCfg.height == latest.height) {
+                    return@withLock
+                }
+
+                val updatedCfg = prevCfg.copy(
+                    width = latest.width,
+                    height = latest.height,
+                    densityDpi = latest.densityDpi,
+                    bitrateBps = requestedBitrateBps,
+                    fps = requestedFps,
                 )
-                .build()
-            activeSendQueue.get()?.enqueueControl(Frame.fromEnvelope(metricsEnv))
-            encoder.reconfigure(updatedCfg)
+
+                // Stop old encoder FIRST, send DisplayMetrics with exact encoded dims, then start new encoder.
+                encoder.start(updatedCfg) { encodedSize ->
+                    val metricsEnv = Envelope.newBuilder()
+                        .setDisplayMetrics(
+                            ProtoDisplayMetrics.newBuilder()
+                                .setWidth(encodedSize.width)
+                                .setHeight(encodedSize.height)
+                                .setRotationDeg(latest.rotationDeg)
+                                .build()
+                        )
+                        .build()
+                    queue.enqueueControl(Frame.fromEnvelope(metricsEnv))
+                }
+            }
         }
     }
 
-    private fun refreshDisplayMetrics() {
+    private fun readSystemDisplaySnapshot(): DisplaySnapshot {
         val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        display?.getRealMetrics(dm)
-        if (dm.widthPixels > 0 && dm.heightPixels > 0) {
-            currentWidth = dm.widthPixels
-            currentHeight = dm.heightPixels
-            currentDensityDpi = dm.densityDpi
-        }
-        currentRotationDeg = when (display?.rotation) {
+        val rotationDeg = when (display?.rotation) {
             Surface.ROTATION_90 -> 90
             Surface.ROTATION_180 -> 180
             Surface.ROTATION_270 -> 270
             else -> 0
         }
+
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        display?.getRealMetrics(dm)
+        val densityDpi = if (dm.densityDpi > 0) dm.densityDpi else DisplayMetrics.DENSITY_DEFAULT
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && display != null) {
+            val bounds = runCatching {
+                val displayCtx = createDisplayContext(display)
+                displayCtx.getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds
+            }.getOrNull()
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                return DisplaySnapshot(
+                    width = bounds.width(),
+                    height = bounds.height(),
+                    densityDpi = densityDpi,
+                    rotationDeg = rotationDeg,
+                )
+            }
+        }
+
+        val width = if (dm.widthPixels > 0) dm.widthPixels else lastSystemSnapshot.width
+        val height = if (dm.heightPixels > 0) dm.heightPixels else lastSystemSnapshot.height
+        return DisplaySnapshot(
+            width = width,
+            height = height,
+            densityDpi = densityDpi,
+            rotationDeg = rotationDeg,
+        )
     }
 
     private fun stopSessionAndSelf() {
@@ -402,7 +514,7 @@ class RemoteControlService : Service() {
         acceptJob?.cancel()
         acceptJob = null
         activeSendQueue.getAndSet(null)?.close()
-        screenEncoder?.stop()
+        screenEncoder?.release()
         screenEncoder = null
         tcpServer?.close()
         tcpServer = null

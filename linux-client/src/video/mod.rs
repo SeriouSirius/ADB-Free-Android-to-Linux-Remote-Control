@@ -90,10 +90,63 @@ pub enum DecoderCommand {
 /// Callback invoked when the decoder thread needs a fresh IDR keyframe from Android.
 pub type KeyframeRequester = Box<dyn Fn() + Send + 'static>;
 
+/// RAII wrapper holding a reusable FFmpeg hardware device context (`VA-API` / `CUDA`)
+/// so rotation resets do not pay the ~300-500ms device re-open cost.
+struct HwDeviceGuard {
+    ptr: *mut ffi::AVBufferRef,
+}
+
+unsafe impl Send for HwDeviceGuard {}
+
+impl HwDeviceGuard {
+    fn try_create(codec: VideoCodec) -> Option<Self> {
+        for dev_type in [
+            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+        ] {
+            unsafe {
+                let mut hw_device_ctx: *mut ffi::AVBufferRef = ptr::null_mut();
+                let ret = ffi::av_hwdevice_ctx_create(
+                    &mut hw_device_ctx,
+                    dev_type,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                );
+                if ret >= 0 && !hw_device_ctx.is_null() {
+                    info!(?dev_type, ?codec, "initialized hardware video decoder device");
+                    return Some(Self { ptr: hw_device_ctx });
+                }
+            }
+        }
+        debug!(?codec, "no VA-API/CUDA hardware decoder available; using software decoder");
+        None
+    }
+
+    fn attach_to(&self, ctx: &mut ffmpeg::codec::context::Context) -> bool {
+        unsafe {
+            let av_ctx = ctx.as_mut_ptr();
+            (*av_ctx).hw_device_ctx = ffi::av_buffer_ref(self.ptr);
+            !(*av_ctx).hw_device_ctx.is_null()
+        }
+    }
+}
+
+impl Drop for HwDeviceGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                ffi::av_buffer_unref(&mut self.ptr);
+            }
+        }
+    }
+}
+
 /// Stateful FFmpeg decoder wrapping VA-API/CUDA hwaccel attempt with software fallback.
 pub struct H264Decoder {
     codec: VideoCodec,
     allow_hwaccel: bool,
+    hw_device: Option<HwDeviceGuard>,
     decoder: ffmpeg::decoder::Video,
     hw_active: bool,
     scaler: Option<ScalerState>,
@@ -111,10 +164,16 @@ struct ScalerState {
 impl H264Decoder {
     pub fn new(codec: VideoCodec, allow_hwaccel: bool) -> Result<Self, VideoError> {
         ensure_ffmpeg_init()?;
-        let (decoder, hw_active) = open_decoder(codec, allow_hwaccel)?;
+        let hw_device = if allow_hwaccel {
+            HwDeviceGuard::try_create(codec)
+        } else {
+            None
+        };
+        let (decoder, hw_active) = open_decoder(codec, hw_device.as_ref())?;
         Ok(Self {
             codec,
             allow_hwaccel,
+            hw_device,
             decoder,
             hw_active,
             scaler: None,
@@ -123,11 +182,15 @@ impl H264Decoder {
         })
     }
 
-    /// Re-initializes the underlying FFmpeg codec context (e.g., on screen rotation/resolution change).
+    /// Re-initializes the underlying FFmpeg codec context (e.g., on screen rotation/resolution change)
+    /// while reusing the opened VA-API/CUDA hardware device for fast rotation transitions.
     pub fn reset(&mut self, codec: VideoCodec) -> Result<(), VideoError> {
         self.codec = codec;
         let _ = self.decoder.send_eof();
-        let (decoder, hw_active) = open_decoder(codec, self.allow_hwaccel)?;
+        if self.allow_hwaccel && self.hw_device.is_none() {
+            self.hw_device = HwDeviceGuard::try_create(codec);
+        }
+        let (decoder, hw_active) = open_decoder(codec, self.hw_device.as_ref())?;
         self.decoder = decoder;
         self.hw_active = hw_active;
         self.scaler = None;
@@ -143,15 +206,9 @@ impl H264Decoder {
         let is_keyframe = (pkt.flags & video_flags::KEYFRAME) != 0;
 
         if is_config {
-            debug!(len = pkt.data.len(), "received codec config (SPS/PPS)");
+            debug!(len = pkt.data.len(), "cached codec config (SPS/PPS)");
             self.cached_config = Some(pkt.data.clone());
-            // Also feed directly in case the sender does not bundle config with IDR.
-            let mut av_pkt = ffmpeg::Packet::copy(&pkt.data);
-            av_pkt.set_pts(Some(pkt.pts_us as i64));
-            if let Err(err) = self.decoder.send_packet(&av_pkt) {
-                debug!(%err, "codec config packet accepted/deferred");
-            }
-            return self.drain_frames();
+            return Ok(Vec::new());
         }
 
         if self.waiting_for_keyframe && !is_keyframe {
@@ -187,7 +244,8 @@ impl H264Decoder {
                 if self.hw_active {
                     warn!(%err, "hardware decoder failed; falling back to software decoder");
                     self.allow_hwaccel = false;
-                    let (sw_dec, _) = open_decoder(self.codec, false)?;
+                    self.hw_device = None;
+                    let (sw_dec, _) = open_decoder(self.codec, None)?;
                     self.decoder = sw_dec;
                     self.hw_active = false;
                     self.scaler = None;
@@ -198,7 +256,21 @@ impl H264Decoder {
             }
         }
 
-        self.drain_frames()
+        match self.drain_frames() {
+            Ok(frames) => Ok(frames),
+            Err(err) if self.hw_active => {
+                warn!(%err, "hardware frame transfer/decode failed; falling back to software decoder");
+                self.allow_hwaccel = false;
+                self.hw_device = None;
+                let (sw_dec, _) = open_decoder(self.codec, None)?;
+                self.decoder = sw_dec;
+                self.hw_active = false;
+                self.scaler = None;
+                self.waiting_for_keyframe = true;
+                Ok(Vec::new())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn drain_frames(&mut self) -> Result<Vec<DecodedFrame>, VideoError> {
@@ -260,29 +332,13 @@ impl H264Decoder {
 
 fn open_decoder(
     codec: VideoCodec,
-    allow_hwaccel: bool,
+    hw_device: Option<&HwDeviceGuard>,
 ) -> Result<(ffmpeg::decoder::Video, bool), VideoError> {
     let ff_codec = ffmpeg::decoder::find(codec.ffmpeg_id())
         .ok_or(VideoError::DecoderNotFound(codec))?;
 
     let mut ctx = ffmpeg::codec::context::Context::new_with_codec(ff_codec);
-    let mut hw_active = false;
-
-    if allow_hwaccel {
-        for dev_type in [
-            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
-            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
-        ] {
-            if try_attach_hw_device(&mut ctx, dev_type) {
-                info!(?dev_type, ?codec, "initialized hardware video decoder");
-                hw_active = true;
-                break;
-            }
-        }
-        if !hw_active {
-            debug!(?codec, "no VA-API/CUDA hardware decoder available; using software decoder");
-        }
-    }
+    let hw_active = hw_device.map(|d| d.attach_to(&mut ctx)).unwrap_or(false);
 
     // Configure low-latency flags on AVCodecContext.
     unsafe {
@@ -296,29 +352,6 @@ fn open_decoder(
 
     let video_decoder = ctx.decoder().video()?;
     Ok((video_decoder, hw_active))
-}
-
-fn try_attach_hw_device(
-    ctx: &mut ffmpeg::codec::context::Context,
-    dev_type: ffi::AVHWDeviceType,
-) -> bool {
-    unsafe {
-        let mut hw_device_ctx: *mut ffi::AVBufferRef = ptr::null_mut();
-        let ret = ffi::av_hwdevice_ctx_create(
-            &mut hw_device_ctx,
-            dev_type,
-            ptr::null(),
-            ptr::null_mut(),
-            0,
-        );
-        if ret < 0 || hw_device_ctx.is_null() {
-            return false;
-        }
-        let av_ctx = ctx.as_mut_ptr();
-        (*av_ctx).hw_device_ctx = ffi::av_buffer_ref(hw_device_ctx);
-        ffi::av_buffer_unref(&mut hw_device_ctx);
-        !(*av_ctx).hw_device_ctx.is_null()
-    }
 }
 
 fn is_hw_pixel_format(fmt: Pixel) -> bool {

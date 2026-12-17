@@ -14,3 +14,6 @@ android-agent/.idea/
 *.aab
 *.keystore
 *.jks
+
+# Test log
+test/

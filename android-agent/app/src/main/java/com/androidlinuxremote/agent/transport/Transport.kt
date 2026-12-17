@@ -9,7 +9,7 @@ data class TransportCapabilities(
 ) {
     companion object {
         val WIFI_LAN = TransportCapabilities(
-            maxRecommendedBitrateBps = 8_000_000,
+            maxRecommendedBitrateBps = 30_000_000,
             maxRecommendedFps = 60,
             supportsVideo = true,
         )

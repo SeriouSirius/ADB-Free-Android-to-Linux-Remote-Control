@@ -122,10 +122,10 @@ class MainActivity : AppCompatActivity() {
         }
         ipText.text = ipSummary
         if (running) {
-            statusText.text = "Remote Server Running (Port ${ProtocolConstants.DEFAULT_TCP_PORT})"
+            statusText.text = "Remote Server v0.1.2 Running (Port ${ProtocolConstants.DEFAULT_TCP_PORT})"
             toggleButton.text = "Stop Remote Sharing"
         } else {
-            statusText.text = "Remote Server Stopped (ADB-Free)"
+            statusText.text = "Remote Server v0.1.2 Stopped (ADB-Free)"
             toggleButton.text = "Start Remote Sharing"
         }
     }

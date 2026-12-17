@@ -28,7 +28,7 @@ pub struct TransportCapabilities {
 
 impl TransportCapabilities {
     pub const WIFI_LAN: Self = Self {
-        max_recommended_bitrate_bps: 8_000_000,
+        max_recommended_bitrate_bps: 30_000_000,
         max_recommended_fps: 60,
         supports_video: true,
     };
