@@ -33,6 +33,9 @@ pub enum VideoError {
 
     #[error("FFmpeg error: {0}")]
     Ffmpeg(#[from] ffmpeg::Error),
+
+    #[error("decoder stalled without producing frames; requesting keyframe")]
+    NeedsKeyframe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +49,13 @@ impl VideoCodec {
         match name.to_ascii_lowercase().as_str() {
             "h265" | "hevc" => Self::H265,
             _ => Self::H264,
+        }
+    }
+
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::H265 => "h265",
         }
     }
 
@@ -152,6 +162,7 @@ pub struct H264Decoder {
     scaler: Option<ScalerState>,
     cached_config: Option<Bytes>,
     waiting_for_keyframe: bool,
+    consecutive_empty_packets: u32,
 }
 
 struct ScalerState {
@@ -179,6 +190,7 @@ impl H264Decoder {
             scaler: None,
             cached_config: None,
             waiting_for_keyframe: false,
+            consecutive_empty_packets: 0,
         })
     }
 
@@ -196,6 +208,7 @@ impl H264Decoder {
         self.scaler = None;
         self.cached_config = None;
         self.waiting_for_keyframe = false;
+        self.consecutive_empty_packets = 0;
         info!(?codec, hw_active, "video decoder reset");
         Ok(())
     }
@@ -250,14 +263,29 @@ impl H264Decoder {
                     self.hw_active = false;
                     self.scaler = None;
                     self.waiting_for_keyframe = true;
-                    return Ok(Vec::new());
+                    self.consecutive_empty_packets = 0;
+                    return Err(VideoError::NeedsKeyframe);
                 }
+                self.waiting_for_keyframe = true;
+                self.consecutive_empty_packets = 0;
                 return Err(VideoError::Ffmpeg(err));
             }
         }
 
         match self.drain_frames() {
-            Ok(frames) => Ok(frames),
+            Ok(frames) => {
+                if frames.is_empty() {
+                    self.consecutive_empty_packets = self.consecutive_empty_packets.saturating_add(1);
+                    if self.consecutive_empty_packets >= 8 {
+                        self.waiting_for_keyframe = true;
+                        self.consecutive_empty_packets = 0;
+                        return Err(VideoError::NeedsKeyframe);
+                    }
+                } else {
+                    self.consecutive_empty_packets = 0;
+                }
+                Ok(frames)
+            }
             Err(err) if self.hw_active => {
                 warn!(%err, "hardware frame transfer/decode failed; falling back to software decoder");
                 self.allow_hwaccel = false;
@@ -267,9 +295,14 @@ impl H264Decoder {
                 self.hw_active = false;
                 self.scaler = None;
                 self.waiting_for_keyframe = true;
-                Ok(Vec::new())
+                self.consecutive_empty_packets = 0;
+                Err(VideoError::NeedsKeyframe)
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                self.waiting_for_keyframe = true;
+                self.consecutive_empty_packets = 0;
+                Err(err)
+            }
         }
     }
 
@@ -464,6 +497,9 @@ mod tests {
     fn decoder_initializes_and_resets_cleanly() {
         let mut decoder = H264Decoder::new(VideoCodec::H264, false).unwrap();
         decoder.reset(VideoCodec::H264).unwrap();
+        decoder.reset(VideoCodec::H265).unwrap();
+        let mut hevc_decoder = H264Decoder::new(VideoCodec::H265, false).unwrap();
+        hevc_decoder.reset(VideoCodec::H265).unwrap();
     }
 
     #[test]

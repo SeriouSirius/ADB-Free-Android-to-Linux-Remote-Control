@@ -2,8 +2,10 @@ package com.androidlinuxremote.agent.input
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Context
 import android.graphics.Path
 import android.graphics.PointF
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -13,6 +15,7 @@ import android.util.Log
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.androidlinuxremote.agent.audio.AudioCapturer
 import com.androidlinuxremote.agent.clipboard.ClipboardSyncManager
 import com.androidlinuxremote.agent.proto.GlobalAction
 import com.androidlinuxremote.agent.proto.KeyEvent
@@ -41,6 +44,9 @@ class RemoteAccessibilityService : AccessibilityService() {
     private var gestureInFlight: Boolean = false
     private var pendingMove: PointF? = null
     private var pendingUp: PointF? = null
+
+    // Paired two-finger pinch-to-zoom state (pointer_id 1 & 2, main Looper only).
+    private val pinchAssembler = PinchGestureAssembler(PINCH_POINTER_A, PINCH_POINTER_B)
 
     // Tracks our last committed text in the active input field to strip browser inline autocomplete
     // suffixes (e.g., "g" -> browser shows "google.com" -> typing "o" yields "go", not "gooogle.com").
@@ -89,6 +95,38 @@ class RemoteAccessibilityService : AccessibilityService() {
         Log.w(TAG, "RemoteAccessibilityService interrupted")
     }
 
+    /**
+     * When PC-Only Audio mode (local speaker muted) is active, intercepts the Android device's
+     * physical Volume Up / Volume Down / Mute hardware buttons so they adjust the Linux PC audio
+     * loudness smoothly without unmuting the Android tablet's built-in speakers.
+     */
+    override fun onKeyEvent(event: AndroidKeyEvent?): Boolean {
+        if (event == null || !AudioCapturer.isPcOnlyAudioActive()) {
+            return super.onKeyEvent(event)
+        }
+        return when (event.keyCode) {
+            AndroidKeyEvent.KEYCODE_VOLUME_UP -> {
+                if (event.action == AndroidKeyEvent.ACTION_DOWN) {
+                    AudioCapturer.adjustActiveRemoteVolume(+1)
+                }
+                true
+            }
+            AndroidKeyEvent.KEYCODE_VOLUME_DOWN -> {
+                if (event.action == AndroidKeyEvent.ACTION_DOWN) {
+                    AudioCapturer.adjustActiveRemoteVolume(-1)
+                }
+                true
+            }
+            AndroidKeyEvent.KEYCODE_VOLUME_MUTE -> {
+                if (event.action == AndroidKeyEvent.ACTION_DOWN) {
+                    AudioCapturer.toggleActiveRemoteMute()
+                }
+                true
+            }
+            else -> super.onKeyEvent(event)
+        }
+    }
+
     override fun onDestroy() {
         if (instance === this) {
             instance = null
@@ -111,6 +149,10 @@ class RemoteAccessibilityService : AccessibilityService() {
 
         mainHandler.post {
             clearTrackedTypingState()
+            if (event.pointerId == PINCH_POINTER_A || event.pointerId == PINCH_POINTER_B) {
+                handlePinchTouch(event.pointerId, event.action, px, py)
+                return@post
+            }
             when (event.action) {
                 TouchEvent.Action.DOWN -> handleTouchDown(px, py)
                 TouchEvent.Action.MOVE -> handleTouchMove(px, py)
@@ -175,7 +217,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             val keyCode = event.androidKeycode
             val ctrlHeld = (event.metaState and AndroidKeyEvent.META_CTRL_ON) != 0
 
-            // Navigation keys that work globally without an editable node.
+            // Navigation & media volume keys that work globally without an editable node.
             when (keyCode) {
                 AndroidKeyEvent.KEYCODE_BACK,
                 AndroidKeyEvent.KEYCODE_ESCAPE -> {
@@ -184,6 +226,32 @@ class RemoteAccessibilityService : AccessibilityService() {
                 }
                 AndroidKeyEvent.KEYCODE_HOME -> {
                     performGlobalAction(GLOBAL_ACTION_HOME)
+                    return@post
+                }
+                AndroidKeyEvent.KEYCODE_VOLUME_UP -> {
+                    if (AudioCapturer.isPcOnlyAudioActive()) {
+                        AudioCapturer.adjustActiveRemoteVolume(+1)
+                    } else {
+                        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        am.adjustStreamVolume(
+                            AudioManager.STREAM_MUSIC,
+                            AudioManager.ADJUST_RAISE,
+                            AudioManager.FLAG_SHOW_UI,
+                        )
+                    }
+                    return@post
+                }
+                AndroidKeyEvent.KEYCODE_VOLUME_DOWN -> {
+                    if (AudioCapturer.isPcOnlyAudioActive()) {
+                        AudioCapturer.adjustActiveRemoteVolume(-1)
+                    } else {
+                        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        am.adjustStreamVolume(
+                            AudioManager.STREAM_MUSIC,
+                            AudioManager.ADJUST_LOWER,
+                            AudioManager.FLAG_SHOW_UI,
+                        )
+                    }
                     return@post
                 }
             }
@@ -381,11 +449,63 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun resetStrokeState() {
+    private fun handlePinchTouch(
+        pointerId: Int,
+        action: TouchEvent.Action?,
+        px: Float,
+        py: Float,
+    ) {
+        when (action) {
+            TouchEvent.Action.DOWN -> {
+                resetSingleFingerStrokeState()
+                pinchAssembler.onDown(pointerId, px, py)
+            }
+            TouchEvent.Action.MOVE -> {
+                pinchAssembler.onMove(pointerId, px, py)
+            }
+            TouchEvent.Action.UP -> {
+                val pinch = pinchAssembler.onUp(pointerId, px, py)
+                if (pinch != null) {
+                    dispatchTwoFingerPinch(pinch)
+                }
+            }
+            TouchEvent.Action.CANCEL,
+            TouchEvent.Action.UNRECOGNIZED,
+            null -> {
+                pinchAssembler.clear()
+            }
+        }
+    }
+
+    private fun dispatchTwoFingerPinch(pinch: PinchGesture) {
+        val pathA = Path().apply {
+            moveTo(pinch.startAx, pinch.startAy)
+            lineTo(pinch.endAx, pinch.endAy)
+        }
+        val pathB = Path().apply {
+            moveTo(pinch.startBx, pinch.startBy)
+            lineTo(pinch.endBx, pinch.endBy)
+        }
+        val strokeA = GestureDescription.StrokeDescription(pathA, 0L, PINCH_DURATION_MS, false)
+        val strokeB = GestureDescription.StrokeDescription(pathB, 0L, PINCH_DURATION_MS, false)
+        val gesture = GestureDescription.Builder()
+            .addStroke(strokeA)
+            .addStroke(strokeB)
+            .build()
+        val ok = dispatchGesture(gesture, null, mainHandler)
+        Log.i(TAG, "dispatchTwoFingerPinch -> $ok")
+    }
+
+    private fun resetSingleFingerStrokeState() {
         activeStroke = null
         gestureInFlight = false
         pendingMove = null
         pendingUp = null
+    }
+
+    private fun resetStrokeState() {
+        resetSingleFingerStrokeState()
+        pinchAssembler.clear()
     }
 
     // --- AccessibilityNodeInfo Text Helpers ---
@@ -587,6 +707,9 @@ class RemoteAccessibilityService : AccessibilityService() {
         private const val UP_STROKE_MS = 10L
         private const val CONTROLLED_SCROLL_THRESHOLD_PX = 30.0
         private const val CONTROLLED_SCROLL_MOVE_MS = 65L
+        private const val PINCH_POINTER_A = 1
+        private const val PINCH_POINTER_B = 2
+        private const val PINCH_DURATION_MS = 200L
 
         @Volatile
         var instance: RemoteAccessibilityService? = null

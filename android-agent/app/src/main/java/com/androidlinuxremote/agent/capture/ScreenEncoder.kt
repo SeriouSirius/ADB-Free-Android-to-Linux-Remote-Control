@@ -4,6 +4,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.os.Build
@@ -19,6 +20,23 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
+enum class VideoCodec(
+    val wireName: String,
+    val mimeType: String,
+    val displayLabel: String,
+) {
+    H264("h264", MediaFormat.MIMETYPE_VIDEO_AVC, "H.264 (AVC)"),
+    H265("h265", MediaFormat.MIMETYPE_VIDEO_HEVC, "H.265 (HEVC)");
+
+    companion object {
+        fun fromWireName(name: String?): VideoCodec? = when (name?.trim()?.lowercase()) {
+            "h265", "hevc" -> H265
+            "h264", "avc" -> H264
+            else -> null
+        }
+    }
+}
+
 data class EncoderConfig(
     val width: Int,
     val height: Int,
@@ -28,6 +46,7 @@ data class EncoderConfig(
     val iFrameIntervalSec: Int = 2,
     /** Optional cap on the shorter edge; `0` preserves full native resolution. */
     val maxShortEdge: Int = 0,
+    val codec: VideoCodec = VideoCodec.H264,
 ) {
     private val scale: Double
         get() {
@@ -46,6 +65,7 @@ data class EncoderConfig(
 data class EncodedSize(
     val width: Int,
     val height: Int,
+    val codec: VideoCodec = VideoCodec.H264,
 )
 
 /**
@@ -74,27 +94,30 @@ class ScreenEncoder(
     var activeEncodedSize: EncodedSize? = null
         private set
 
+    val activeCodec: VideoCodec?
+        get() = activeEncodedSize?.codec
+
     /**
      * Stops any previous encoder, configures [MediaCodec] at the highest supported resolution
      * up to [config] (native by default), invokes [onBeforeStart] with the exact encoded dimensions
-     * (so `Handshake` / `DisplayMetrics` is sent cleanly before new frames), and starts streaming.
+     * and active codec (falling back to H.264 if H.265/HEVC is unavailable), and starts streaming.
      */
     suspend fun start(
         config: EncoderConfig,
         onBeforeStart: (suspend (EncodedSize) -> Unit)? = null,
     ): EncodedSize {
         stopEncoderOnly()
-        currentConfig = config
 
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        val size = fitToEncoderCapabilities(codec, config.alignedWidth, config.alignedHeight)
+        val (codec, effectiveCodec, size) = createAndConfigureCodec(config)
+        val effectiveConfig = config.copy(codec = effectiveCodec)
+        currentConfig = effectiveConfig
+
         val effectiveDpi = if (config.width > 0) {
             (config.densityDpi * size.width / config.width).coerceAtLeast(120)
         } else {
             config.densityDpi
         }
 
-        configureCodecWithFallback(codec, size.width, size.height, config)
         val surface = codec.createInputSurface()
 
         // Emit Handshake / DisplayMetrics after the old encoder is stopped and before new frames flow.
@@ -133,9 +156,40 @@ class ScreenEncoder(
         }
         Log.i(
             TAG,
-            "Started H.264 ScreenEncoder ${size.width}x${size.height} (native ${config.width}x${config.height}) @ ${config.fps}fps, ${config.bitrateBps}bps",
+            "Started ${effectiveCodec.displayLabel} ScreenEncoder ${size.width}x${size.height} (native ${config.width}x${config.height}) @ ${config.fps}fps, ${config.bitrateBps}bps",
         )
         return size
+    }
+
+    private fun createAndConfigureCodec(config: EncoderConfig): Triple<MediaCodec, VideoCodec, EncodedSize> {
+        val candidates = if (config.codec == VideoCodec.H265) {
+            listOf(VideoCodec.H265, VideoCodec.H264)
+        } else {
+            listOf(VideoCodec.H264)
+        }
+
+        var lastError: Exception? = null
+        for (candidate in candidates) {
+            var codec: MediaCodec? = null
+            try {
+                codec = MediaCodec.createEncoderByType(candidate.mimeType)
+                val size = fitToEncoderCapabilities(
+                    codec = codec,
+                    videoCodec = candidate,
+                    requestedWidth = config.alignedWidth,
+                    requestedHeight = config.alignedHeight,
+                )
+                configureCodecWithFallback(codec, candidate, size.width, size.height, config)
+                return Triple(codec, candidate, size)
+            } catch (e: Exception) {
+                lastError = e
+                runCatching { codec?.release() }
+                if (candidate == VideoCodec.H265) {
+                    Log.w(TAG, "H.265/HEVC encoder unavailable or rejected config; falling back to H.264", e)
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("No supported video encoder available")
     }
 
     fun requestKeyframe() {
@@ -192,14 +246,15 @@ class ScreenEncoder(
 
     private fun fitToEncoderCapabilities(
         codec: MediaCodec,
+        videoCodec: VideoCodec,
         requestedWidth: Int,
         requestedHeight: Int,
     ): EncodedSize {
         val caps = runCatching {
             codec.codecInfo
-                .getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                .getCapabilitiesForType(videoCodec.mimeType)
                 .videoCapabilities
-        }.getOrNull() ?: return EncodedSize(requestedWidth, requestedHeight)
+        }.getOrNull() ?: return EncodedSize(requestedWidth, requestedHeight, videoCodec)
 
         val wAlign = caps.widthAlignment.coerceAtLeast(2)
         val hAlign = caps.heightAlignment.coerceAtLeast(2)
@@ -210,10 +265,10 @@ class ScreenEncoder(
         var w = alignDown(requestedWidth, wAlign)
         var h = alignDown(requestedHeight, hAlign)
         if (caps.isSizeSupported(w, h)) {
-            return EncodedSize(w, h)
+            return EncodedSize(w, h, videoCodec)
         }
 
-        // Proportionally step down only when the hardware H.264 encoder does not support native size.
+        // Proportionally step down only when the hardware encoder does not support native size.
         var factor = 0.9
         while (factor >= 0.25) {
             w = alignDown((requestedWidth * factor).toInt(), wAlign)
@@ -221,57 +276,65 @@ class ScreenEncoder(
             if (caps.isSizeSupported(w, h)) {
                 Log.w(
                     TAG,
-                    "Encoder does not support ${requestedWidth}x${requestedHeight}; scaled to ${w}x${h}",
+                    "${videoCodec.displayLabel} encoder does not support ${requestedWidth}x${requestedHeight}; scaled to ${w}x${h}",
                 )
-                return EncodedSize(w, h)
+                return EncodedSize(w, h, videoCodec)
             }
             factor -= 0.05
         }
 
         val fallbackW = alignDown(minOf(requestedWidth, caps.supportedWidths.upper), wAlign)
         val fallbackH = alignDown(minOf(requestedHeight, caps.supportedHeights.upper), hAlign)
-        Log.w(TAG, "Using clamped encoder bounds ${fallbackW}x${fallbackH}")
-        return EncodedSize(fallbackW, fallbackH)
+        Log.w(TAG, "Using clamped ${videoCodec.displayLabel} encoder bounds ${fallbackW}x${fallbackH}")
+        return EncodedSize(fallbackW, fallbackH, videoCodec)
     }
 
     private fun createBaseFormat(
+        videoCodec: VideoCodec,
         width: Int,
         height: Int,
         config: EncoderConfig,
-    ): MediaFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+    ): MediaFormat = MediaFormat.createVideoFormat(videoCodec.mimeType, width, height).apply {
         setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
         setInteger(MediaFormat.KEY_BIT_RATE, config.bitrateBps)
         setInteger(MediaFormat.KEY_FRAME_RATE, config.fps)
         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, config.iFrameIntervalSec)
-        // Repeat SPS/PPS before IDR frames when supported for fast recovery after packet drops.
+        // Repeat SPS/PPS (or VPS/SPS/PPS for HEVC) before IDR frames when supported.
         setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
     }
 
     private fun configureCodecWithFallback(
         codec: MediaCodec,
+        videoCodec: VideoCodec,
         width: Int,
         height: Int,
         config: EncoderConfig,
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            // Try low-latency + VBR first for sharp UI text and minimal frame delay.
+            // Try low-latency + VBR + zero B-frames first (critical for H.265/HEVC low-delay RPS).
             try {
-                val fmt = createBaseFormat(width, height, config).apply {
+                val fmt = createBaseFormat(videoCodec, width, height, config).apply {
                     setInteger(MediaFormat.KEY_LATENCY, 1)
                     setInteger(
                         MediaFormat.KEY_BITRATE_MODE,
                         MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
                     )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                    }
                 }
                 codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 return
             } catch (e: Exception) {
-                Log.w(TAG, "Device rejected KEY_LATENCY/VBR; trying KEY_LATENCY only", e)
+                Log.w(TAG, "Device rejected KEY_LATENCY/VBR/B0; trying KEY_LATENCY + B0 only", e)
             }
 
             try {
-                val lowLatencyFormat = createBaseFormat(width, height, config).apply {
+                val lowLatencyFormat = createBaseFormat(videoCodec, width, height, config).apply {
                     setInteger(MediaFormat.KEY_LATENCY, 1)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                    }
                 }
                 codec.configure(lowLatencyFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 return
@@ -280,7 +343,12 @@ class ScreenEncoder(
             }
         }
 
-        codec.configure(createBaseFormat(width, height, config), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        codec.configure(
+            createBaseFormat(videoCodec, width, height, config),
+            null,
+            null,
+            MediaCodec.CONFIGURE_FLAG_ENCODE,
+        )
     }
 
     private suspend fun drainOutputLoop(codec: MediaCodec) {
@@ -334,5 +402,14 @@ class ScreenEncoder(
         private const val TAG = "ScreenEncoder"
         private const val VIRTUAL_DISPLAY_NAME = "AndroidLinuxRemoteDisplay"
         private const val DEQUEUE_TIMEOUT_US = 10_000L
+
+        /** Returns true if the device exposes a regular encoder for [codec] (e.g. HEVC). */
+        fun isEncoderSupported(codec: VideoCodec): Boolean {
+            return runCatching {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                    info.isEncoder && info.supportedTypes.any { it.equals(codec.mimeType, ignoreCase = true) }
+                }
+            }.getOrDefault(codec == VideoCodec.H264)
+        }
     }
 }

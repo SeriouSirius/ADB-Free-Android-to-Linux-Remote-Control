@@ -26,12 +26,15 @@ import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.androidlinuxremote.agent.MainActivity
 import com.androidlinuxremote.agent.R
+import com.androidlinuxremote.agent.audio.AudioCapturer
 import com.androidlinuxremote.agent.capture.EncoderConfig
 import com.androidlinuxremote.agent.capture.ScreenEncoder
+import com.androidlinuxremote.agent.capture.VideoCodec
 import com.androidlinuxremote.agent.clipboard.ClipboardBridgeActivity
 import com.androidlinuxremote.agent.clipboard.ClipboardSyncManager
 import com.androidlinuxremote.agent.input.RemoteAccessibilityService
 import com.androidlinuxremote.agent.input.RemoteInputMethodService
+import com.androidlinuxremote.agent.proto.AudioConfig
 import com.androidlinuxremote.agent.proto.DisplayMetrics as ProtoDisplayMetrics
 import com.androidlinuxremote.agent.proto.Envelope
 import com.androidlinuxremote.agent.proto.Handshake
@@ -77,13 +80,16 @@ class RemoteControlService : Service() {
 
     private var mediaProjection: MediaProjection? = null
     private var screenEncoder: ScreenEncoder? = null
+    private var audioCapturer: AudioCapturer? = null
     private var tcpServer: TcpTransportServer? = null
     private var mdnsAdvertiser: MdnsAdvertiser? = null
 
     private var tcpAcceptJob: Job? = null
     private var usbSessionJob: Job? = null
+    private var activeSessionJob: Job? = null
 
     private val activeSendQueue = AtomicReference<PrioritySendQueue?>(null)
+    private val activeTransport = AtomicReference<Transport?>(null)
 
     @Volatile
     private var lastSystemSnapshot = DisplaySnapshot(1080, 1920, DisplayMetrics.DENSITY_DEFAULT, 0)
@@ -96,6 +102,9 @@ class RemoteControlService : Service() {
 
     @Volatile
     private var requestedFps: Int = 60
+
+    @Volatile
+    private var activeSessionCodec: VideoCodec = VideoCodec.H264
 
     @Volatile
     private var videoStreamingPaused: Boolean = false
@@ -172,6 +181,8 @@ class RemoteControlService : Service() {
                 }
                 val port = intent.getIntExtra(EXTRA_PORT, ProtocolConstants.DEFAULT_TCP_PORT)
                 val useTls = intent.getBooleanExtra(EXTRA_USE_TLS, true)
+                preferredDefaultCodec =
+                    VideoCodec.fromWireName(intent.getStringExtra(EXTRA_CODEC)) ?: preferredDefaultCodec
 
                 if (resultCode != Activity.RESULT_OK || resultData == null) {
                     Log.e(TAG, "Missing MediaProjection permission result")
@@ -251,7 +262,15 @@ class RemoteControlService : Service() {
             )
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val fgsType = if (AudioCapturer.hasRecordAudioPermission(this)) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+            startForeground(NOTIFICATION_ID, notification, fgsType)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
@@ -291,6 +310,15 @@ class RemoteControlService : Service() {
             },
         )
         screenEncoder = encoder
+
+        audioCapturer = AudioCapturer(
+            context = this,
+            mediaProjection = projection,
+            scope = serviceScope,
+            onAudioFrame = { frame ->
+                activeSendQueue.get()?.enqueueAudio(frame)
+            },
+        )
 
         // 1. Prepare TLS Keystore identity (when TLS is enabled).
         val (sslContext, certInfo) = if (useTls) {
@@ -334,7 +362,7 @@ class RemoteControlService : Service() {
                     }
                     lastError = null
                     Log.i(TAG, "Accepted Linux client TCP connection (tls=${server.tlsEnabled})")
-                    runSerializedSession(transport, encoder)
+                    launchPreemptingSession(transport, encoder)
                 }
             } catch (e: Exception) {
                 if (isActive) {
@@ -351,19 +379,38 @@ class RemoteControlService : Service() {
         val encoder = screenEncoder ?: return
         val usbTransport = UsbAccessoryTransport.tryOpenAttached(this) ?: return
         usbSessionJob?.cancel()
-        usbSessionJob = serviceScope.launch(Dispatchers.IO) {
-            Log.i(TAG, "Starting USB AOA session")
-            runSerializedSession(usbTransport, encoder)
+        usbSessionJob = launchPreemptingSession(usbTransport, encoder)
+    }
+
+    /**
+     * Immediately closes any stale/half-open previous client transport and launches the new
+     * session serialized by [sessionMutex], enabling instant Wi-Fi auto-reconnect recovery.
+     */
+    private fun launchPreemptingSession(transport: Transport, encoder: ScreenEncoder): Job {
+        val prevTransport = activeTransport.getAndSet(null)
+        val prevJob = activeSessionJob
+        val nextJob = serviceScope.launch(Dispatchers.IO) {
+            if (prevTransport != null) {
+                Log.i(TAG, "Preempting previous client session for newly connected client")
+                runCatching { prevTransport.close() }
+            }
+            prevJob?.cancel()
+            runSerializedSession(transport, encoder)
         }
+        activeSessionJob = nextJob
+        return nextJob
     }
 
     private suspend fun runSerializedSession(transport: Transport, encoder: ScreenEncoder) {
         sessionMutex.withLock {
+            activeTransport.set(transport)
             try {
                 handleClientSession(transport, encoder)
             } catch (e: Exception) {
                 Log.w(TAG, "Client session ended: ${e.message}")
             } finally {
+                activeTransport.compareAndSet(transport, null)
+                audioCapturer?.stop()
                 encoderMutex.withLock {
                     encoder.stopEncoderOnly()
                 }
@@ -381,8 +428,9 @@ class RemoteControlService : Service() {
 
         val sendQueue = PrioritySendQueue(
             controlCapacity = 64,
-            videoCapacity = 4,
-            keyframeDropThreshold = 3,
+            audioCapacity = 3,
+            videoCapacity = 8,
+            keyframeDropThreshold = 1,
             onRequestKeyframe = { encoder.requestKeyframe() },
         )
         activeSendQueue.set(sendQueue)
@@ -416,23 +464,14 @@ class RemoteControlService : Service() {
                 16_000_000.coerceAtMost(transport.capabilities.maxRecommendedBitrateBps)
             }
             requestedFps = transport.capabilities.maxRecommendedFps
+            activeSessionCodec = preferredDefaultCodec
 
             val config = buildEncoderConfig(snap, transport.capabilities)
 
             encoderMutex.withLock {
                 encoder.start(config) { encodedSize ->
-                    val handshake = Envelope.newBuilder()
-                        .setHandshake(
-                            Handshake.newBuilder()
-                                .setProtocolVersion(ProtocolConstants.PROTOCOL_VERSION)
-                                .setDeviceName("${Build.MANUFACTURER} ${Build.MODEL} (v0.3.2 api=${Build.VERSION.SDK_INT})".trim())
-                                .setVideoWidth(encodedSize.width)
-                                .setVideoHeight(encodedSize.height)
-                                .setRotationDeg(snap.rotationDeg)
-                                .setCodec("h264")
-                                .build()
-                        )
-                        .build()
+                    activeSessionCodec = encodedSize.codec
+                    val handshake = buildServerHandshake(encodedSize, snap.rotationDeg)
                     sendQueue.enqueueControl(Frame.fromEnvelope(handshake))
                 }
             }
@@ -450,6 +489,22 @@ class RemoteControlService : Service() {
         }
     }
 
+    private fun buildServerHandshake(
+        encodedSize: com.androidlinuxremote.agent.capture.EncodedSize,
+        rotationDeg: Int,
+    ): Envelope = Envelope.newBuilder()
+        .setHandshake(
+            Handshake.newBuilder()
+                .setProtocolVersion(ProtocolConstants.PROTOCOL_VERSION)
+                .setDeviceName("${Build.MANUFACTURER} ${Build.MODEL} (v0.4.5 api=${Build.VERSION.SDK_INT})".trim())
+                .setVideoWidth(encodedSize.width)
+                .setVideoHeight(encodedSize.height)
+                .setRotationDeg(rotationDeg)
+                .setCodec(encodedSize.codec.wireName)
+                .build()
+        )
+        .build()
+
     private fun buildEncoderConfig(
         snap: DisplaySnapshot,
         caps: TransportCapabilities,
@@ -462,6 +517,7 @@ class RemoteControlService : Service() {
             bitrateBps = requestedBitrateBps.coerceAtMost(caps.maxRecommendedBitrateBps),
             fps = requestedFps.coerceIn(1, caps.maxRecommendedFps),
             maxShortEdge = if (isBluetoothLike) 480 else 0,
+            codec = activeSessionCodec,
         )
     }
 
@@ -484,7 +540,25 @@ class RemoteControlService : Service() {
                 when (envelope.payloadCase) {
                     Envelope.PayloadCase.HANDSHAKE -> {
                         val hs = envelope.handshake
-                        Log.i(TAG, "Client handshake: ${hs.deviceName} (v${hs.protocolVersion})")
+                        Log.i(
+                            TAG,
+                            "Client handshake: ${hs.deviceName} (v${hs.protocolVersion}, codec='${hs.codec}')",
+                        )
+                        val requestedCodec = VideoCodec.fromWireName(hs.codec)
+                        if (requestedCodec != null && requestedCodec != activeSessionCodec) {
+                            activeSessionCodec = requestedCodec
+                            if (!videoStreamingPaused) {
+                                val snap = targetSnapshot
+                                val cfg = buildEncoderConfig(snap, transport.capabilities)
+                                encoderMutex.withLock {
+                                    encoder.start(cfg) { encodedSize ->
+                                        activeSessionCodec = encodedSize.codec
+                                        val updatedHs = buildServerHandshake(encodedSize, snap.rotationDeg)
+                                        sendQueue.enqueueControl(Frame.fromEnvelope(updatedHs))
+                                    }
+                                }
+                            }
+                        }
                     }
                     Envelope.PayloadCase.STREAM_CONTROL -> {
                         val sc = envelope.streamControl
@@ -547,6 +621,28 @@ class RemoteControlService : Service() {
                     }
                     Envelope.PayloadCase.CLIPBOARD_ACK -> {
                         Log.d(TAG, "Received ClipboardAck seq=${envelope.clipboardAck.sequenceId}")
+                    }
+                    Envelope.PayloadCase.AUDIO_CONFIG -> {
+                        val ac = envelope.audioConfig
+                        val capturer = audioCapturer
+                        if (ac.enabled && capturer != null) {
+                            val requestedRate = if (ac.sampleRateHz > 0) ac.sampleRateHz else AudioCapturer.DEFAULT_SAMPLE_RATE_HZ
+                            val started = capturer.start(requestedRate)
+                            val reply = Envelope.newBuilder()
+                                .setAudioConfig(
+                                    AudioConfig.newBuilder()
+                                        .setEnabled(started)
+                                        .setCodec("pcm_s16le")
+                                        .setSampleRateHz(requestedRate)
+                                        .setChannels(AudioCapturer.CHANNELS)
+                                        .build()
+                                )
+                                .build()
+                            sendQueue.enqueueControl(Frame.fromEnvelope(reply))
+                        } else {
+                            capturer?.stop()
+                            Log.i(TAG, "Audio forwarding disabled by client")
+                        }
                     }
                     Envelope.PayloadCase.DISPLAY_METRICS,
                     Envelope.PayloadCase.PAYLOAD_NOT_SET,
@@ -673,7 +769,14 @@ class RemoteControlService : Service() {
         tcpAcceptJob = null
         usbSessionJob?.cancel()
         usbSessionJob = null
+        activeSessionJob?.cancel()
+        activeSessionJob = null
+        activeTransport.getAndSet(null)?.let { t ->
+            serviceScope.launch(Dispatchers.IO) { runCatching { t.close() } }
+        }
         activeSendQueue.getAndSet(null)?.close()
+        audioCapturer?.stop()
+        audioCapturer = null
         screenEncoder?.release()
         screenEncoder = null
         tcpServer?.close()
@@ -695,6 +798,10 @@ class RemoteControlService : Service() {
         const val EXTRA_RESULT_DATA = "extra_result_data"
         const val EXTRA_PORT = "extra_port"
         const val EXTRA_USE_TLS = "extra_use_tls"
+        const val EXTRA_CODEC = "extra_codec"
+
+        @Volatile
+        var preferredDefaultCodec: VideoCodec = VideoCodec.H264
 
         @Volatile
         var isRunning: Boolean = false

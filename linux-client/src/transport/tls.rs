@@ -136,6 +136,11 @@ pub enum TlsTrustPolicy {
         peer_key: String,
         trust_store_path: PathBuf,
     },
+    /// Non-interactive verification against an already-trusted fingerprint (used by auto-reconnect).
+    TrustStoreOnly {
+        peer_key: String,
+        trust_store_path: PathBuf,
+    },
 }
 
 #[derive(Debug)]
@@ -221,6 +226,25 @@ impl PairingCertVerifier {
                     Err(RustlsError::General(
                         "TLS pairing rejected by user".to_string(),
                     ))
+                }
+            }
+
+            TlsTrustPolicy::TrustStoreOnly {
+                peer_key,
+                trust_store_path,
+            } => {
+                let store = TrustStore::load(trust_store_path);
+                match store.get(peer_key) {
+                    Some(known) if known == fp_hex => {
+                        info!(%peer_key, "re-verified Android TLS certificate from trust store");
+                        Ok(())
+                    }
+                    Some(known) => Err(RustlsError::General(format!(
+                        "TLS certificate fingerprint changed on reconnect for {peer_key} (expected {known}, got {fp_hex})"
+                    ))),
+                    None => Err(RustlsError::General(format!(
+                        "no trusted TLS fingerprint found for {peer_key}; reconnect requires initial pairing"
+                    ))),
                 }
             }
         }

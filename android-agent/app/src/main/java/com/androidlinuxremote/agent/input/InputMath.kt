@@ -165,3 +165,62 @@ object InputMath {
         return Triple(nodeText, selStart, selEnd)
     }
 }
+
+data class PinchGesture(
+    val startAx: Float,
+    val startAy: Float,
+    val endAx: Float,
+    val endAy: Float,
+    val startBx: Float,
+    val startBy: Float,
+    val endBx: Float,
+    val endBy: Float,
+)
+
+/**
+ * Pure Kotlin state machine pairing simultaneous two-finger pinch-to-zoom events
+ * (`pointerId = 1` and `pointerId = 2`) into a single atomic [PinchGesture].
+ */
+class PinchGestureAssembler(
+    private val pointerA: Int = 1,
+    private val pointerB: Int = 2,
+) {
+    private val starts = mutableMapOf<Int, Pair<Float, Float>>()
+    private val ends = mutableMapOf<Int, Pair<Float, Float>>()
+
+    fun onDown(pointerId: Int, x: Float, y: Float) {
+        starts[pointerId] = x to y
+        ends.remove(pointerId)
+    }
+
+    fun onMove(pointerId: Int, x: Float, y: Float) {
+        ends[pointerId] = x to y
+    }
+
+    fun onUp(pointerId: Int, x: Float, y: Float): PinchGesture? {
+        ends[pointerId] = x to y
+        val startA = starts[pointerA]
+        val startB = starts[pointerB]
+        val endA = ends[pointerA]
+        val endB = ends[pointerB]
+        if (startA != null && startB != null && endA != null && endB != null) {
+            clear()
+            return PinchGesture(
+                startAx = startA.first,
+                startAy = startA.second,
+                endAx = endA.first,
+                endAy = endA.second,
+                startBx = startB.first,
+                startBy = startB.second,
+                endBx = endB.first,
+                endBy = endB.second,
+            )
+        }
+        return null
+    }
+
+    fun clear() {
+        starts.clear()
+        ends.clear()
+    }
+}

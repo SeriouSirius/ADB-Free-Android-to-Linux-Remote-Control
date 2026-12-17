@@ -14,8 +14,9 @@ pub const HEADER_LEN: usize = 6;
 /// Hard cap on any single frame payload (8 MiB) to protect against malformed streams.
 pub const MAX_PAYLOAD_LEN: usize = 8 * 1024 * 1024;
 
-/// Prefix length inside video channel payloads: 8-byte big-endian `pts_us`.
+/// Prefix length inside video and audio channel payloads: 8-byte big-endian `pts_us`.
 pub const VIDEO_PTS_LEN: usize = 8;
+pub const AUDIO_PTS_LEN: usize = 8;
 
 /// Wire protocol version exchanged in `Handshake`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -28,6 +29,16 @@ pub mod channel {
     pub const CONTROL: u8 = 0x02;
     /// Keep-alive Ping/Pong (`8-byte u64 timestamp`).
     pub const PING_PONG: u8 = 0x03;
+    /// Audio stream (Android -> Linux): `[8-byte pts_us][raw PCM s16le or Opus bytes]`.
+    pub const AUDIO: u8 = 0x04;
+}
+
+/// Flags for `channel::AUDIO` frames.
+pub mod audio_flags {
+    /// Raw 16-bit signed little-endian interleaved PCM (`pcm_s16le`).
+    pub const PCM_S16LE: u8 = 0x00;
+    /// Reserved for Opus packet payloads.
+    pub const OPUS: u8 = 0x01;
 }
 
 /// Flags for `channel::VIDEO` frames.
@@ -61,6 +72,9 @@ pub enum ProtocolError {
 
     #[error("invalid video payload: expected at least {VIDEO_PTS_LEN} bytes, got {0}")]
     VideoPayloadTooShort(usize),
+
+    #[error("invalid audio payload: expected at least {AUDIO_PTS_LEN} bytes, got {0}")]
+    AudioPayloadTooShort(usize),
 
     #[error("invalid ping/pong payload: expected 8 bytes, got {0}")]
     InvalidPingPayload(usize),
@@ -127,6 +141,33 @@ impl Frame {
         let pts_us = header.get_u64();
         let nal = self.payload.slice(VIDEO_PTS_LEN..);
         Ok((pts_us, nal))
+    }
+
+    pub fn audio(flags: u8, pts_us: u64, audio_bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let total_len = AUDIO_PTS_LEN
+            .checked_add(audio_bytes.len())
+            .ok_or(ProtocolError::PayloadTooLarge(usize::MAX))?;
+        if total_len > MAX_PAYLOAD_LEN {
+            return Err(ProtocolError::PayloadTooLarge(total_len));
+        }
+        let mut buf = BytesMut::with_capacity(total_len);
+        buf.put_u64(pts_us);
+        buf.put_slice(audio_bytes);
+        Ok(Self {
+            channel: channel::AUDIO,
+            flags,
+            payload: buf.freeze(),
+        })
+    }
+
+    pub fn parse_audio_payload(&self) -> Result<(u64, Bytes), ProtocolError> {
+        if self.payload.len() < AUDIO_PTS_LEN {
+            return Err(ProtocolError::AudioPayloadTooShort(self.payload.len()));
+        }
+        let mut header = &self.payload[..AUDIO_PTS_LEN];
+        let pts_us = header.get_u64();
+        let data = self.payload.slice(AUDIO_PTS_LEN..);
+        Ok((pts_us, data))
     }
 
     pub fn ping(timestamp_ms: u64) -> Self {
@@ -305,5 +346,25 @@ mod tests {
         let frame = Frame::new(channel::VIDEO, video_flags::NONE, vec![1, 2, 3]).unwrap();
         let err = frame.parse_video_payload().unwrap_err();
         assert!(matches!(err, ProtocolError::VideoPayloadTooShort(3)));
+    }
+
+    #[test]
+    fn golden_audio_frame_encoding() {
+        let pcm = [0x01u8, 0x00, 0xFF, 0x7F];
+        let frame = Frame::audio(audio_flags::PCM_S16LE, 0x0000_0000_0000_4E20, &pcm).unwrap();
+        let raw = frame.encode_to_bytes().unwrap();
+
+        let expected: Vec<u8> = vec![
+            0x04, // channel = AUDIO
+            0x00, // flags = PCM_S16LE
+            0x00, 0x00, 0x00, 0x0C, // payload_len = 12 (8 pts + 4 pcm)
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4E, 0x20, // pts_us = 20000
+            0x01, 0x00, 0xFF, 0x7F, // pcm_s16le samples
+        ];
+        assert_eq!(raw.as_ref(), expected.as_slice());
+
+        let (pts, data) = frame.parse_audio_payload().unwrap();
+        assert_eq!(pts, 20_000);
+        assert_eq!(data.as_ref(), &pcm);
     }
 }

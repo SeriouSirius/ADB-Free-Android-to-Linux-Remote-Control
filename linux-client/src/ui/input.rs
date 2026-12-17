@@ -85,10 +85,11 @@ pub fn map_shortcut_to_global_action(
     }
 }
 
-/// Maps SDL2 navigation/control keys (and Ctrl+letter shortcuts) to Android `KEYCODE_*`.
+/// Maps SDL2 navigation/control keys (and Ctrl+letter shortcuts, Alt+=/Alt+- volume) to Android `KEYCODE_*`.
 /// Normal printable characters are sent via `Event::TextInput` (`pb::TextInput`) instead.
 pub fn map_sdl_keycode_to_android(keycode: Keycode, keymod: Mod) -> Option<u32> {
     let has_ctrl = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
+    let has_alt = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD);
 
     match keycode {
         Keycode::Return => Some(KEYCODE_ENTER),
@@ -107,6 +108,8 @@ pub fn map_sdl_keycode_to_android(keycode: Keycode, keymod: Mod) -> Option<u32> 
         Keycode::PageDown => Some(KEYCODE_PAGE_DOWN),
         Keycode::VolumeUp => Some(KEYCODE_VOLUME_UP),
         Keycode::VolumeDown => Some(KEYCODE_VOLUME_DOWN),
+        Keycode::Equals | Keycode::Plus | Keycode::KpPlus if has_alt => Some(KEYCODE_VOLUME_UP),
+        Keycode::Minus | Keycode::KpMinus if has_alt => Some(KEYCODE_VOLUME_DOWN),
         Keycode::AcHome => Some(KEYCODE_HOME),
         Keycode::AcBack => Some(KEYCODE_BACK),
         // Forward Ctrl+A..Z (e.g. Ctrl+A, Ctrl+C, Ctrl+V, Ctrl+X) as KeyEvents with META_CTRL_ON.
@@ -184,6 +187,10 @@ pub fn make_global_action_envelope(action: pb::global_action::Type) -> pb::Envel
     }
 }
 
+/// Reserved `TouchEvent.pointer_id` values for simultaneous two-finger pinch-to-zoom gestures.
+pub const PINCH_POINTER_A: u32 = 1;
+pub const PINCH_POINTER_B: u32 = 2;
+
 /// Converts accumulated vertical mouse wheel notches (`wheel_y > 0` = scroll up / drag down)
 /// into a smooth normalized touch swipe around `(norm_x, norm_y)`.
 pub fn build_scroll_swipe_envelopes(norm_x: f32, norm_y: f32, wheel_y: i32) -> Vec<pb::Envelope> {
@@ -201,6 +208,38 @@ pub fn build_scroll_swipe_envelopes(norm_x: f32, norm_y: f32, wheel_y: i32) -> V
         make_touch_envelope(pb::touch_event::Action::Down, 0, start_x, start_y, 1.0),
         make_touch_envelope(pb::touch_event::Action::Move, 0, start_x, end_y, 1.0),
         make_touch_envelope(pb::touch_event::Action::Up, 0, start_x, end_y, 0.0),
+    ]
+}
+
+/// Converts `Ctrl + MouseWheel` notches (`wheel_y > 0` = zoom in / spread apart,
+/// `wheel_y < 0` = zoom out / pinch together) into a paired two-finger pinch gesture
+/// (`pointer_id = 1` and `pointer_id = 2`) centered around `(norm_x, norm_y)`.
+pub fn build_pinch_zoom_envelopes(norm_x: f32, norm_y: f32, wheel_y: i32) -> Vec<pb::Envelope> {
+    if wheel_y == 0 {
+        return Vec::new();
+    }
+    let steps = wheel_y.clamp(-3, 3).abs() as f32;
+    let cx = norm_x.clamp(0.28, 0.72);
+    let cy = norm_y.clamp(0.28, 0.72);
+    let min_r = 0.05f32;
+    let max_r = (min_r + 0.07 * steps).min(0.26);
+
+    let (r_start, r_end) = if wheel_y > 0 {
+        (min_r, max_r)
+    } else {
+        (max_r, min_r)
+    };
+
+    let (ax0, ay0) = ((cx - r_start).clamp(0.02, 0.98), (cy - r_start).clamp(0.02, 0.98));
+    let (bx0, by0) = ((cx + r_start).clamp(0.02, 0.98), (cy + r_start).clamp(0.02, 0.98));
+    let (ax1, ay1) = ((cx - r_end).clamp(0.02, 0.98), (cy - r_end).clamp(0.02, 0.98));
+    let (bx1, by1) = ((cx + r_end).clamp(0.02, 0.98), (cy + r_end).clamp(0.02, 0.98));
+
+    vec![
+        make_touch_envelope(pb::touch_event::Action::Down, PINCH_POINTER_A, ax0, ay0, 1.0),
+        make_touch_envelope(pb::touch_event::Action::Down, PINCH_POINTER_B, bx0, by0, 1.0),
+        make_touch_envelope(pb::touch_event::Action::Up, PINCH_POINTER_A, ax1, ay1, 0.0),
+        make_touch_envelope(pb::touch_event::Action::Up, PINCH_POINTER_B, bx1, by1, 0.0),
     ]
 }
 
@@ -229,6 +268,18 @@ mod tests {
         assert_eq!(
             map_sdl_keycode_to_android(Keycode::V, Mod::RCTRLMOD),
             Some(KEYCODE_A + 21)
+        );
+        assert_eq!(
+            map_sdl_keycode_to_android(Keycode::Equals, Mod::LALTMOD),
+            Some(KEYCODE_VOLUME_UP)
+        );
+        assert_eq!(
+            map_sdl_keycode_to_android(Keycode::Minus, Mod::LALTMOD),
+            Some(KEYCODE_VOLUME_DOWN)
+        );
+        assert_eq!(
+            map_sdl_keycode_to_android(Keycode::Minus, Mod::NOMOD),
+            None
         );
     }
 
@@ -287,5 +338,42 @@ mod tests {
                 other => panic!("expected TouchEvent, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn pinch_zoom_spreads_for_zoom_in_and_pinches_for_zoom_out() {
+        let zoom_in = build_pinch_zoom_envelopes(0.5, 0.5, 2);
+        assert_eq!(zoom_in.len(), 4);
+        let pts: Vec<pb::TouchEvent> = zoom_in
+            .into_iter()
+            .map(|e| match e.payload {
+                Some(pb::envelope::Payload::Touch(t)) => t,
+                other => panic!("expected TouchEvent, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(pts[0].pointer_id, PINCH_POINTER_A);
+        assert_eq!(pts[1].pointer_id, PINCH_POINTER_B);
+        assert_eq!(pts[2].pointer_id, PINCH_POINTER_A);
+        assert_eq!(pts[3].pointer_id, PINCH_POINTER_B);
+        let start_dist = (pts[1].x - pts[0].x).hypot(pts[1].y - pts[0].y);
+        let end_dist = (pts[3].x - pts[2].x).hypot(pts[3].y - pts[2].y);
+        assert!(end_dist > start_dist, "zoom in must spread fingers apart");
+
+        let zoom_out = build_pinch_zoom_envelopes(0.0, 1.0, -1);
+        assert_eq!(zoom_out.len(), 4);
+        let out_pts: Vec<pb::TouchEvent> = zoom_out
+            .into_iter()
+            .map(|e| match e.payload {
+                Some(pb::envelope::Payload::Touch(t)) => {
+                    assert!((0.0..=1.0).contains(&t.x));
+                    assert!((0.0..=1.0).contains(&t.y));
+                    t
+                }
+                other => panic!("expected TouchEvent, got {other:?}"),
+            })
+            .collect();
+        let out_start = (out_pts[1].x - out_pts[0].x).hypot(out_pts[1].y - out_pts[0].y);
+        let out_end = (out_pts[3].x - out_pts[2].x).hypot(out_pts[3].y - out_pts[2].y);
+        assert!(out_end < out_start, "zoom out must bring fingers together");
     }
 }

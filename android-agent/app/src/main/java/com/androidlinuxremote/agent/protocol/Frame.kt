@@ -12,8 +12,9 @@ object ProtocolConstants {
     /** Hard cap on any single frame payload (8 MiB). */
     const val MAX_PAYLOAD_LEN: Int = 8 * 1024 * 1024
 
-    /** Leading 8-byte big-endian pts_us prefix inside video payloads. */
+    /** Leading 8-byte big-endian pts_us prefix inside video and audio payloads. */
     const val VIDEO_PTS_LEN: Int = 8
+    const val AUDIO_PTS_LEN: Int = 8
 
     /** Wire protocol version exchanged in Handshake. */
     const val PROTOCOL_VERSION: Int = 1
@@ -25,6 +26,7 @@ object ProtocolConstants {
     const val CHANNEL_VIDEO: Byte = 0x01
     const val CHANNEL_CONTROL: Byte = 0x02
     const val CHANNEL_PING_PONG: Byte = 0x03
+    const val CHANNEL_AUDIO: Byte = 0x04
 
     // Video flags (channel = 0x01)
     const val VIDEO_FLAG_NONE: Byte = 0x00
@@ -37,6 +39,10 @@ object ProtocolConstants {
     // Ping/Pong flags (channel = 0x03)
     const val PING_FLAG_PING: Byte = 0x00
     const val PING_FLAG_PONG: Byte = 0x01
+
+    // Audio flags (channel = 0x04)
+    const val AUDIO_FLAG_PCM_S16LE: Byte = 0x00
+    const val AUDIO_FLAG_OPUS: Byte = 0x01
 }
 
 class ProtocolException(message: String, cause: Throwable? = null) : IOException(message, cause)
@@ -103,6 +109,19 @@ data class Frame(
         return VideoPayload(ptsUs = ptsUs, nalBytes = nal)
     }
 
+    fun parseAudioPayload(): Pair<Long, ByteArray> {
+        if (payload.size < ProtocolConstants.AUDIO_PTS_LEN) {
+            throw ProtocolException(
+                "Invalid audio payload: expected at least ${ProtocolConstants.AUDIO_PTS_LEN} bytes, got ${payload.size}"
+            )
+        }
+        val ptsUs = ByteBuffer.wrap(payload, 0, ProtocolConstants.AUDIO_PTS_LEN)
+            .order(ByteOrder.BIG_ENDIAN)
+            .long
+        val data = payload.copyOfRange(ProtocolConstants.AUDIO_PTS_LEN, payload.size)
+        return ptsUs to data
+    }
+
     fun parsePingTimestamp(): Long {
         if (payload.size != 8) {
             throw ProtocolException("Invalid ping/pong payload: expected 8 bytes, got ${payload.size}")
@@ -164,6 +183,21 @@ data class Frame(
             buf.put(nalBytes)
             return Frame(
                 channel = ProtocolConstants.CHANNEL_VIDEO,
+                flags = flags,
+                payload = buf.array(),
+            )
+        }
+
+        fun audio(flags: Byte, ptsUs: Long, audioBytes: ByteArray): Frame {
+            val totalLen = ProtocolConstants.AUDIO_PTS_LEN + audioBytes.size
+            if (totalLen > ProtocolConstants.MAX_PAYLOAD_LEN) {
+                throw ProtocolException("Audio payload length $totalLen exceeds hard cap")
+            }
+            val buf = ByteBuffer.allocate(totalLen).order(ByteOrder.BIG_ENDIAN)
+            buf.putLong(ptsUs)
+            buf.put(audioBytes)
+            return Frame(
+                channel = ProtocolConstants.CHANNEL_AUDIO,
                 flags = flags,
                 payload = buf.array(),
             )

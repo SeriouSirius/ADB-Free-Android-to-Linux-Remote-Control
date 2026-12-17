@@ -71,4 +71,29 @@ class FrameCodecTest {
             ProtocolCodec.readFrame(ByteArrayInputStream(header))
         }
     }
+
+    @Test
+    fun goldenAudioFrameEncodingMatchesRust() {
+        val pcm = byteArrayOf(0x01, 0x00, 0xFF.toByte(), 0x7F)
+        val frame = Frame.audio(
+            flags = ProtocolConstants.AUDIO_FLAG_PCM_S16LE,
+            ptsUs = 20_000L,
+            audioBytes = pcm,
+        )
+        val raw = frame.encodeToBytes()
+
+        val expected = byteArrayOf(
+            0x04, // channel = AUDIO
+            0x00, // flags = PCM_S16LE
+            0x00, 0x00, 0x00, 0x0C, // payload_len = 12 (8 pts + 4 pcm)
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4E, 0x20, // pts_us = 20000
+            0x01, 0x00, 0xFF.toByte(), 0x7F, // pcm_s16le samples
+        )
+        assertArrayEquals(expected, raw)
+
+        val decoded = ProtocolCodec.readFrame(ByteArrayInputStream(raw))
+        val (pts, data) = decoded.parseAudioPayload()
+        assertEquals(20_000L, pts)
+        assertArrayEquals(pcm, data)
+    }
 }

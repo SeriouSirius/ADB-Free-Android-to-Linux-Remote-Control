@@ -80,9 +80,12 @@ class TcpTransportServer(
         val client = serverSocket.accept()
         try {
             client.tcpNoDelay = true
+            client.keepAlive = true
             if (client is SSLSocket) {
+                client.soTimeout = HANDSHAKE_TIMEOUT_MS
                 client.useClientMode = false
                 client.startHandshake()
+                client.soTimeout = 0
             }
             TcpSocketTransport(client)
         } catch (e: Exception) {
@@ -93,5 +96,9 @@ class TcpTransportServer(
 
     fun close() {
         runCatching { serverSocket.close() }
+    }
+
+    companion object {
+        private const val HANDSHAKE_TIMEOUT_MS = 10_000
     }
 }

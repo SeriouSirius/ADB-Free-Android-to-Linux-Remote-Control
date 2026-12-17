@@ -20,6 +20,9 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.androidlinuxremote.agent.audio.AudioCapturer
+import com.androidlinuxremote.agent.capture.ScreenEncoder
+import com.androidlinuxremote.agent.capture.VideoCodec
 import com.androidlinuxremote.agent.clipboard.ClipboardSyncManager
 import com.androidlinuxremote.agent.input.RemoteAccessibilityService
 import com.androidlinuxremote.agent.input.RemoteInputMethodService
@@ -33,14 +36,32 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusText: TextView
     private lateinit var pairingPinText: TextView
+    private lateinit var audioStatusText: TextView
     private lateinit var accessibilityText: TextView
     private lateinit var imeText: TextView
     private lateinit var ipText: TextView
     private lateinit var toggleButton: Button
+    private lateinit var codecButton: Button
+    private lateinit var audioOutputButton: Button
+    private lateinit var audioPermissionButton: Button
     private lateinit var accessibilityButton: Button
     private lateinit var imeSettingsButton: Button
     private lateinit var switchImeButton: Button
     private lateinit var pushClipboardButton: Button
+
+    private var selectedCodec: VideoCodec = VideoCodec.H264
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val msg = if (granted) {
+            "Audio forwarding permission granted (restart sharing if already running)"
+        } else {
+            "Audio permission denied (video & control still work)"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        updateUi(running = RemoteControlService.isRunning)
+    }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -58,6 +79,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra(RemoteControlService.EXTRA_RESULT_DATA, result.data)
                 putExtra(RemoteControlService.EXTRA_PORT, ProtocolConstants.DEFAULT_TCP_PORT)
                 putExtra(RemoteControlService.EXTRA_USE_TLS, true)
+                putExtra(RemoteControlService.EXTRA_CODEC, selectedCodec.wireName)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
             updateUi(running = true)
@@ -84,6 +106,11 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(0, 16, 0, 8)
         }
+        audioStatusText = TextView(this).apply {
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setPadding(0, 6, 0, 4)
+        }
         accessibilityText = TextView(this).apply {
             textSize = 14f
             gravity = Gravity.CENTER
@@ -105,6 +132,57 @@ class MainActivity : AppCompatActivity() {
                     stopRemoteService()
                 } else {
                     startFlow()
+                }
+            }
+        }
+        codecButton = Button(this).apply {
+            setOnClickListener {
+                if (selectedCodec == VideoCodec.H264) {
+                    if (ScreenEncoder.isEncoderSupported(VideoCodec.H265)) {
+                        selectedCodec = VideoCodec.H265
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "H.265 (HEVC) encoder not supported on this device",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                } else {
+                    selectedCodec = VideoCodec.H264
+                }
+                RemoteControlService.preferredDefaultCodec = selectedCodec
+                if (RemoteControlService.isRunning) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Default codec set to ${selectedCodec.displayLabel} (applies to next connection)",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                updateUi(running = RemoteControlService.isRunning)
+            }
+        }
+        audioOutputButton = Button(this).apply {
+            setOnClickListener {
+                val next = !AudioCapturer.muteLocalSpeaker
+                AudioCapturer.setMuteLocalSpeakerPreference(next)
+                val msg = if (next) {
+                    "Audio output: PC Only (Android speaker muted while streaming)"
+                } else {
+                    "Audio output: Both PC & Android speaker"
+                }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                updateUi(running = RemoteControlService.isRunning)
+            }
+        }
+        audioPermissionButton = Button(this).apply {
+            text = "Grant Internal Audio Permission"
+            setOnClickListener {
+                if (!AudioCapturer.isSupported()) {
+                    Toast.makeText(this@MainActivity, "Internal audio capture requires Android 10+", Toast.LENGTH_SHORT).show()
+                } else if (AudioCapturer.hasRecordAudioPermission(this@MainActivity)) {
+                    Toast.makeText(this@MainActivity, "Audio forwarding permission already granted", Toast.LENGTH_SHORT).show()
+                } else {
+                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             }
         }
@@ -145,10 +223,14 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(statusText)
         root.addView(pairingPinText)
+        root.addView(audioStatusText)
         root.addView(accessibilityText)
         root.addView(imeText)
         root.addView(ipText)
         root.addView(toggleButton)
+        root.addView(codecButton)
+        root.addView(audioOutputButton)
+        root.addView(audioPermissionButton)
         root.addView(accessibilityButton)
         root.addView(imeSettingsButton)
         root.addView(switchImeButton)
@@ -219,6 +301,13 @@ class MainActivity : AppCompatActivity() {
         val errLine = RemoteControlService.lastError?.let { "\nLast error: $it" } ?: ""
         ipText.text = "Auto-discover: linux-client --pin $pin\n$ipLines$errLine"
 
+        val volDetail = AudioCapturer.lastVolumeSummary.takeIf { it.isNotEmpty() }?.let { " • $it" } ?: ""
+        audioStatusText.text = when {
+            !AudioCapturer.isSupported() -> "Audio Forwarding: UNAVAILABLE (requires Android 10+)"
+            AudioCapturer.hasRecordAudioPermission(this) -> "Audio Forwarding (Internal): ENABLED (48kHz Stereo$volDetail)"
+            else -> "Audio Forwarding (Internal): DISABLED (tap below to grant)"
+        }
+
         val inputEnabled = RemoteAccessibilityService.instance != null
         accessibilityText.text = if (inputEnabled) {
             "Remote Input (Accessibility): ENABLED"
@@ -233,11 +322,24 @@ class MainActivity : AppCompatActivity() {
             "Auto Clipboard Sync (Remote IME): INACTIVE"
         }
 
+        val hevcAvail = ScreenEncoder.isEncoderSupported(VideoCodec.H265)
+        codecButton.text = if (hevcAvail) {
+            "Video Codec: ${selectedCodec.displayLabel} (tap to switch)"
+        } else {
+            "Video Codec: H.264 (HEVC unavailable)"
+        }
+
+        audioOutputButton.text = if (AudioCapturer.muteLocalSpeaker) {
+            "Audio Output: PC Only — Mute Speaker (tap to switch)"
+        } else {
+            "Audio Output: Both PC & Speaker (tap to switch)"
+        }
+
         if (running) {
-            statusText.text = "Remote Server v0.3.2 Running (TLS + mDNS + USB, Port ${ProtocolConstants.DEFAULT_TCP_PORT})"
+            statusText.text = "Remote Server v0.4.5 Running (TLS + mDNS + USB + Audio)"
             toggleButton.text = "Stop Remote Sharing"
         } else {
-            statusText.text = "Remote Server v0.3.2 Stopped (ADB-Free)"
+            statusText.text = "Remote Server v0.4.5 Stopped (ADB-Free)"
             toggleButton.text = "Start Remote Sharing"
         }
     }

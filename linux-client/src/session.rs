@@ -4,8 +4,9 @@ use crossbeam_channel::{Sender, TrySendError};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
+use crate::audio::{pcm_s16le_bytes_to_i16, AudioEvent, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE_HZ};
 use crate::clipboard::ClipboardBridge;
-use crate::protocol::{channel, pb, ping_flags, video_flags, Frame, PROTOCOL_VERSION};
+use crate::protocol::{audio_flags, channel, pb, ping_flags, video_flags, Frame, PROTOCOL_VERSION};
 use crate::transport::priority_queue::{priority_channel, PrioritySender};
 use crate::transport::{SplitTransport, TransportError};
 use crate::ui::UiNotification;
@@ -18,6 +19,15 @@ pub struct SessionConfig {
     pub control_only: bool,
     pub ping_interval: Duration,
     pub enable_clipboard: bool,
+    pub enable_audio: bool,
+    /// Optional video codec preference (`Some(H265)` / `Some(H264)`), or `None` for server default.
+    pub preferred_codec: Option<VideoCodec>,
+}
+
+/// Reusable receivers preserved across automatic reconnects.
+pub struct SessionChannels {
+    pub outbound_rx: mpsc::Receiver<pb::Envelope>,
+    pub keyframe_req_rx: mpsc::Receiver<()>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -38,18 +48,20 @@ pub fn build_request_keyframe_frame() -> Frame {
     Frame::from_envelope(&env).expect("StreamControl envelope is always small")
 }
 
-/// Runs the async networking session over ANY transport (Wi-Fi TLS/TCP, Bluetooth RFCOMM,
-/// USB Tethering, or USB AOA) inside the background Tokio runtime.
+/// Runs the async networking session over ANY transport (Wi-Fi TLS/TCP, USB Tethering, or USB AOA)
+/// inside the background Tokio runtime. Returns `SessionChannels` intact so the caller can
+/// automatically reconnect without restarting the SDL2 window or FFmpeg decoder thread.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_session(
     transport: SplitTransport,
     config: SessionConfig,
     decoder_tx: Sender<DecoderCommand>,
+    audio_tx: Sender<AudioEvent>,
     ui_tx: Sender<UiNotification>,
     outbound_tx: mpsc::Sender<pb::Envelope>,
-    mut outbound_rx: mpsc::Receiver<pb::Envelope>,
-    mut keyframe_req_rx: mpsc::Receiver<()>,
+    channels: SessionChannels,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<(), TransportError> {
+) -> (Result<(), TransportError>, SessionChannels) {
     let SplitTransport {
         mut reader,
         mut writer,
@@ -68,7 +80,11 @@ pub async fn run_session(
     };
 
     // Send client Handshake + initial StreamControl (bitrate/fps automatically capped by transport
-    // capabilities; e.g., Bluetooth RFCOMM automatically throttles to 800 kbps / 10 fps or 0 fps).
+    // capabilities). Empty `codec` lets Android's UI selection win; explicit `h264`/`h265` requests it.
+    let requested_codec_str = config
+        .preferred_codec
+        .map(|c| c.wire_name().to_string())
+        .unwrap_or_default();
     let client_handshake = pb::Envelope {
         payload: Some(pb::envelope::Payload::Handshake(pb::Handshake {
             protocol_version: PROTOCOL_VERSION,
@@ -76,12 +92,26 @@ pub async fn run_session(
             video_width: 0,
             video_height: 0,
             rotation_deg: 0,
-            codec: "h264".to_string(),
+            codec: requested_codec_str,
         })),
     };
-    priority_tx
-        .send_control(Frame::from_envelope(&client_handshake)?)
-        .await?;
+    if let Err(err) = priority_tx
+        .send_control(match Frame::from_envelope(&client_handshake) {
+            Ok(f) => f,
+            Err(e) => {
+                if let Some(b) = clipboard_bridge.as_mut() {
+                    b.stop();
+                }
+                return (Err(e.into()), channels);
+            }
+        })
+        .await
+    {
+        if let Some(b) = clipboard_bridge.as_mut() {
+            b.stop();
+        }
+        return (Err(err), channels);
+    }
 
     let effective_fps = if config.control_only || !caps.supports_video {
         0
@@ -103,9 +133,35 @@ pub async fn run_session(
             request_keyframe: effective_fps > 0,
         })),
     };
-    priority_tx
-        .send_control(Frame::from_envelope(&init_stream_ctrl)?)
-        .await?;
+    if let Err(err) = priority_tx
+        .send_control(Frame::from_envelope(&init_stream_ctrl).expect("StreamControl fits frame"))
+        .await
+    {
+        if let Some(b) = clipboard_bridge.as_mut() {
+            b.stop();
+        }
+        return (Err(err), channels);
+    }
+
+    let init_audio_cfg = pb::Envelope {
+        payload: Some(pb::envelope::Payload::AudioConfig(pb::AudioConfig {
+            enabled: config.enable_audio,
+            codec: "pcm_s16le".to_string(),
+            sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
+            channels: DEFAULT_CHANNELS as u32,
+        })),
+    };
+    if let Err(err) = priority_tx
+        .send_control(Frame::from_envelope(&init_audio_cfg).expect("AudioConfig fits frame"))
+        .await
+    {
+        if let Some(b) = clipboard_bridge.as_mut() {
+            b.stop();
+        }
+        return (Err(err), channels);
+    }
+
+    let (session_stop_tx, session_stop_rx) = watch::channel(false);
 
     // Spawn writer task (biased priority queue).
     let writer_handle = tokio::spawn(async move { priority_rx.drive_writer(writer.as_mut()).await });
@@ -113,7 +169,7 @@ pub async fn run_session(
     // Spawn heartbeat ping task.
     let ping_tx = priority_tx.clone();
     let ping_interval = config.ping_interval;
-    let mut ping_shutdown = shutdown_rx.clone();
+    let mut ping_stop = session_stop_rx.clone();
     let ping_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(ping_interval);
         ticker.tick().await; // skip immediate first tick
@@ -125,8 +181,8 @@ pub async fn run_session(
                         break;
                     }
                 }
-                _ = ping_shutdown.changed() => {
-                    if *ping_shutdown.borrow() {
+                _ = ping_stop.changed() => {
+                    if *ping_stop.borrow() {
                         break;
                     }
                 }
@@ -137,12 +193,16 @@ pub async fn run_session(
     // Spawn dedicated outbound control/keyframe forwarder task so `reader.read_frame()` is NEVER
     // cancelled mid-frame by `tokio::select!` when mouse/keyboard/clipboard events fire.
     let fwd_tx = priority_tx.clone();
-    let mut fwd_shutdown = shutdown_rx.clone();
+    let mut fwd_stop = session_stop_rx.clone();
+    let SessionChannels {
+        mut outbound_rx,
+        mut keyframe_req_rx,
+    } = channels;
     let outbound_handle = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = fwd_shutdown.changed() => {
-                    if *fwd_shutdown.borrow() {
+                _ = fwd_stop.changed() => {
+                    if *fwd_stop.borrow() {
                         break;
                     }
                 }
@@ -170,12 +230,21 @@ pub async fn run_session(
                 }
             }
         }
+        SessionChannels {
+            outbound_rx,
+            keyframe_req_rx,
+        }
     });
 
-    let mut active_codec = VideoCodec::H264;
+    let mut active_codec = config.preferred_codec.unwrap_or(VideoCodec::H264);
+    let mut waiting_for_keyframe = false;
+    let read_timeout = config
+        .ping_interval
+        .saturating_mul(3)
+        .max(Duration::from_secs(15));
 
-    // Dedicated reader loop: only races with session-terminating shutdown so `read_frame()` is
-    // never cancelled mid-read while the connection remains alive.
+    // Dedicated reader loop: only races with session-terminating shutdown or read inactivity
+    // timeout so `read_frame()` is never cancelled mid-read while the connection remains alive.
     let read_result: Result<(), TransportError> = loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -184,22 +253,31 @@ pub async fn run_session(
                     break Ok(());
                 }
             }
-            frame_res = reader.read_frame() => {
-                match frame_res {
-                    Ok(frame) => {
+            timed_res = tokio::time::timeout(read_timeout, reader.read_frame()) => {
+                match timed_res {
+                    Ok(Ok(frame)) => {
                         handle_incoming_frame(
                             frame,
                             &mut active_codec,
+                            &mut waiting_for_keyframe,
                             &priority_tx,
                             &decoder_tx,
+                            &audio_tx,
                             &ui_tx,
                             clipboard_bridge.as_ref(),
                         )
                         .await;
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         warn!(%err, "transport read error");
-                        let _ = ui_tx.send(UiNotification::Disconnected(err.to_string()));
+                        break Err(err);
+                    }
+                    Err(_) => {
+                        let err = TransportError::Timeout(format!(
+                            "no frames received for {}s",
+                            read_timeout.as_secs()
+                        ));
+                        warn!(%err, "transport read timed out");
                         break Err(err);
                     }
                 }
@@ -210,20 +288,34 @@ pub async fn run_session(
     if let Some(bridge) = clipboard_bridge.as_mut() {
         bridge.stop();
     }
-    outbound_handle.abort();
+    let _ = audio_tx.try_send(AudioEvent::Configure {
+        enabled: false,
+        sample_rate_hz: 0,
+        channels: 0,
+    });
+    let _ = session_stop_tx.send(true);
+    let mut returned_channels = outbound_handle
+        .await
+        .expect("outbound forwarder task panicked");
+    // Drop any buffered input queued during disconnect so stale clicks don't fire on reconnect.
+    while returned_channels.outbound_rx.try_recv().is_ok() {}
+    while returned_channels.keyframe_req_rx.try_recv().is_ok() {}
+
     ping_handle.abort();
     drop(priority_tx);
     let _ = writer_handle.await;
-    let _ = decoder_tx.send(DecoderCommand::Shutdown);
 
-    read_result
+    (read_result, returned_channels)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_incoming_frame(
     frame: Frame,
     active_codec: &mut VideoCodec,
+    waiting_for_keyframe: &mut bool,
     priority_tx: &PrioritySender,
     decoder_tx: &Sender<DecoderCommand>,
+    audio_tx: &Sender<AudioEvent>,
     ui_tx: &Sender<UiNotification>,
     clipboard_bridge: Option<&ClipboardBridge>,
 ) {
@@ -231,19 +323,29 @@ async fn handle_incoming_frame(
         channel::VIDEO => match frame.parse_video_payload() {
             Ok((pts_us, data)) => {
                 let is_config = (frame.flags & video_flags::CONFIG) != 0;
+                let is_keyframe = (frame.flags & video_flags::KEYFRAME) != 0;
+                if *waiting_for_keyframe && !is_config && !is_keyframe {
+                    // Drop trailing orphan P-frames until IDR arrives to prevent HEVC RPS errors.
+                    return;
+                }
                 let pkt = VideoPacket {
                     flags: frame.flags,
                     pts_us,
                     data,
                 };
                 if is_config {
-                    // Never drop SPS/PPS config packets.
+                    // Never drop VPS/SPS/PPS config packets.
                     let _ = decoder_tx.send(DecoderCommand::Packet(pkt));
                 } else {
                     match decoder_tx.try_send(DecoderCommand::Packet(pkt)) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            if is_keyframe {
+                                *waiting_for_keyframe = false;
+                            }
+                        }
                         Err(TrySendError::Full(_)) => {
-                            debug!("decoder queue full; dropping video packet and requesting keyframe");
+                            debug!("decoder queue full; waiting for next keyframe");
+                            *waiting_for_keyframe = true;
                             let _ = priority_tx.try_send_control(build_request_keyframe_frame());
                         }
                         Err(TrySendError::Disconnected(_)) => {}
@@ -253,13 +355,27 @@ async fn handle_incoming_frame(
             Err(err) => warn!(%err, "malformed video frame"),
         },
 
+        channel::AUDIO => match frame.parse_audio_payload() {
+            Ok((pts_us, data)) => {
+                if frame.flags == audio_flags::PCM_S16LE {
+                    let samples = pcm_s16le_bytes_to_i16(&data);
+                    let _ = audio_tx.try_send(AudioEvent::PcmSamples { pts_us, samples });
+                } else {
+                    debug!(flags = frame.flags, "unsupported audio codec flag");
+                }
+            }
+            Err(err) => warn!(%err, "malformed audio frame"),
+        },
+
         channel::CONTROL => match frame.decode_envelope() {
             Ok(envelope) => {
                 handle_envelope(
                     envelope,
                     active_codec,
+                    waiting_for_keyframe,
                     priority_tx,
                     decoder_tx,
+                    audio_tx,
                     ui_tx,
                     clipboard_bridge,
                 )
@@ -286,11 +402,14 @@ async fn handle_incoming_frame(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_envelope(
     envelope: pb::Envelope,
     active_codec: &mut VideoCodec,
+    waiting_for_keyframe: &mut bool,
     priority_tx: &PrioritySender,
     decoder_tx: &Sender<DecoderCommand>,
+    audio_tx: &Sender<AudioEvent>,
     ui_tx: &Sender<UiNotification>,
     clipboard_bridge: Option<&ClipboardBridge>,
 ) {
@@ -310,14 +429,14 @@ async fn handle_envelope(
                 "received server Handshake"
             );
             let codec = VideoCodec::from_wire_name(&hs.codec);
-            if codec != *active_codec {
-                *active_codec = codec;
-                let _ = decoder_tx.send(DecoderCommand::Reset { codec });
-            }
+            *active_codec = codec;
+            *waiting_for_keyframe = false;
+            let _ = decoder_tx.send(DecoderCommand::Reset { codec });
             let _ = ui_tx.send(UiNotification::Connected {
                 device_name: hs.device_name,
                 width: hs.video_width,
                 height: hs.video_height,
+                codec: codec.wire_name().to_string(),
             });
         }
         pb::envelope::Payload::DisplayMetrics(dm) => {
@@ -327,6 +446,7 @@ async fn handle_envelope(
                 rotation = dm.rotation_deg,
                 "received DisplayMetrics update"
             );
+            *waiting_for_keyframe = false;
             let _ = decoder_tx.send(DecoderCommand::Reset {
                 codec: *active_codec,
             });
@@ -338,6 +458,20 @@ async fn handle_envelope(
         }
         pb::envelope::Payload::StreamControl(sc) => {
             debug!(?sc, "received StreamControl");
+        }
+        pb::envelope::Payload::AudioConfig(ac) => {
+            info!(
+                enabled = ac.enabled,
+                codec = %ac.codec,
+                sample_rate_hz = ac.sample_rate_hz,
+                channels = ac.channels,
+                "received server AudioConfig"
+            );
+            let _ = audio_tx.try_send(AudioEvent::Configure {
+                enabled: ac.enabled,
+                sample_rate_hz: ac.sample_rate_hz,
+                channels: ac.channels.min(u8::MAX as u32) as u8,
+            });
         }
         pb::envelope::Payload::ClipboardSync(cb) => {
             let seq = cb.sequence_id;
@@ -388,7 +522,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let mut transport = TcpTransport::from_stream(stream).unwrap();
 
-            // 1. Expect client Handshake and initial StreamControl(request_keyframe=true).
+            // 1. Expect client Handshake, initial StreamControl, and initial AudioConfig.
             let f1 = transport.read_frame().await.unwrap();
             let env1 = f1.decode_envelope().unwrap();
             assert!(matches!(env1.payload, Some(pb::envelope::Payload::Handshake(_))));
@@ -401,6 +535,10 @@ mod tests {
                 }
                 other => panic!("expected StreamControl, got {other:?}"),
             }
+
+            let f3 = transport.read_frame().await.unwrap();
+            let env3 = f3.decode_envelope().unwrap();
+            assert!(matches!(env3.payload, Some(pb::envelope::Payload::AudioConfig(_))));
 
             // 2. Send server Handshake, DisplayMetrics, ClipboardSync, and a Ping.
             let hs = pb::Envelope {
@@ -459,6 +597,7 @@ mod tests {
         });
 
         let (decoder_tx, decoder_rx) = bounded(8);
+        let (audio_tx, _audio_rx) = bounded(8);
         let (ui_tx, ui_rx) = bounded(8);
         let (outbound_tx, outbound_rx) = mpsc::channel(32);
         let (_kf_tx, kf_rx) = mpsc::channel(4);
@@ -470,21 +609,27 @@ mod tests {
             control_only: false,
             ping_interval: Duration::from_secs(60),
             enable_clipboard: false,
+            enable_audio: true,
+            preferred_codec: None,
         };
 
         let client_task = tokio::spawn(async move {
             let transport = TcpTransport::connect(addr).await?.into_split_boxed();
-            run_session(
+            let (res, _channels) = run_session(
                 transport,
                 cfg,
                 decoder_tx,
+                audio_tx,
                 ui_tx,
                 outbound_tx,
-                outbound_rx,
-                kf_rx,
+                SessionChannels {
+                    outbound_rx,
+                    keyframe_req_rx: kf_rx,
+                },
                 shutdown_rx,
             )
-            .await
+            .await;
+            res
         });
 
         server.await.unwrap();
@@ -553,6 +698,7 @@ mod tests {
         });
 
         let (decoder_tx, decoder_rx) = bounded(8);
+        let (audio_tx, _audio_rx) = bounded(8);
         let (ui_tx, _ui_rx) = bounded(8);
         let (outbound_tx, outbound_rx) = mpsc::channel(64);
         let (_kf_tx, kf_rx) = mpsc::channel(4);
@@ -564,22 +710,28 @@ mod tests {
             control_only: false,
             ping_interval: Duration::from_secs(60),
             enable_clipboard: false,
+            enable_audio: false,
+            preferred_codec: Some(VideoCodec::H265),
         };
 
         let client_tx = outbound_tx.clone();
         let client_task = tokio::spawn(async move {
             let transport = TcpTransport::connect(addr).await?.into_split_boxed();
-            run_session(
+            let (res, _channels) = run_session(
                 transport,
                 cfg,
                 decoder_tx,
+                audio_tx,
                 ui_tx,
                 outbound_tx,
-                outbound_rx,
-                kf_rx,
+                SessionChannels {
+                    outbound_rx,
+                    keyframe_req_rx: kf_rx,
+                },
                 shutdown_rx,
             )
-            .await
+            .await;
+            res
         });
 
         // Concurrently flood 30 TouchEvents while the 200 KB video frame is arriving in pieces.

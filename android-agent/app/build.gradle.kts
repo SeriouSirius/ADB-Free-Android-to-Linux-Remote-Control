@@ -12,8 +12,8 @@ android {
         applicationId = "com.androidlinuxremote.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.3.2"
+        versionCode = 18
+        versionName = "0.4.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

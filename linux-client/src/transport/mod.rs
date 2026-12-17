@@ -26,6 +26,9 @@ pub enum TransportError {
     #[error("USB transport error: {0}")]
     Usb(String),
 
+    #[error("transport timed out: {0}")]
+    Timeout(String),
+
     #[error("transport closed")]
     Closed,
 }

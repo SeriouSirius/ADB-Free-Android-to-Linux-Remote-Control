@@ -11,11 +11,13 @@ use sdl2::rect::Rect;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::audio::{AudioEvent, SdlAudioPlayer};
 use crate::protocol::pb;
 use crate::ui::input::{
-    build_scroll_swipe_envelopes, clamp_coords_for_drag, make_global_action_envelope,
-    make_key_envelope, make_text_envelope, make_touch_envelope, map_sdl_keycode_to_android,
-    map_sdl_mod_to_android_meta, map_shortcut_to_global_action, InputConfig,
+    build_pinch_zoom_envelopes, build_scroll_swipe_envelopes, clamp_coords_for_drag,
+    make_global_action_envelope, make_key_envelope, make_text_envelope, make_touch_envelope,
+    map_sdl_keycode_to_android, map_sdl_mod_to_android_meta, map_shortcut_to_global_action,
+    InputConfig,
 };
 use crate::video::DecodedFrame;
 
@@ -26,11 +28,17 @@ pub enum UiNotification {
         device_name: String,
         width: u32,
         height: u32,
+        codec: String,
     },
     DisplayMetrics {
         width: u32,
         height: u32,
         rotation_deg: u32,
+    },
+    Reconnecting {
+        attempt: u32,
+        delay_secs: u64,
+        reason: String,
     },
     Disconnected(String),
 }
@@ -84,13 +92,17 @@ pub fn normalize_coords(mx: i32, my: i32, dst: (i32, i32, u32, u32)) -> Option<(
     Some((norm_x, norm_y))
 }
 
-/// Runs the SDL2 viewer loop. MUST ONLY be invoked on the OS main thread.
+/// Runs the SDL2 viewer loop (video, input capture, and audio playback queue).
+/// MUST ONLY be invoked on the OS main thread.
 pub fn run_viewer(
     initial_title: &str,
     frame_rx: Receiver<DecodedFrame>,
+    audio_rx: Receiver<AudioEvent>,
     ui_rx: Receiver<UiNotification>,
     outbound_tx: mpsc::Sender<pb::Envelope>,
     input_cfg: InputConfig,
+    enable_audio: bool,
+    audio_volume_percent: u8,
 ) -> Result<(), String> {
     // Enable linear/anisotropic texture filtering (default "0" is nearest-neighbor, which blurs/jags small UI text).
     if !sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "2") {
@@ -101,6 +113,8 @@ pub fn run_viewer(
     let video_subsystem = sdl_context.video()?;
     // Enable UTF-8 SDL2 TextInput events for keyboard typing.
     video_subsystem.text_input().start();
+
+    let mut audio_player = SdlAudioPlayer::new(&sdl_context, enable_audio, audio_volume_percent);
 
     let mut video_w: u32 = 540;
     let mut video_h: u32 = 960;
@@ -137,6 +151,9 @@ pub fn run_viewer(
     let mut pending_wheel_y: i32 = 0;
     let mut last_wheel_sent = Instant::now() - Duration::from_secs(1);
     let wheel_min_interval = Duration::from_millis(90);
+    let mut pending_pinch_y: i32 = 0;
+    let mut last_pinch_sent = Instant::now() - Duration::from_secs(1);
+    let pinch_min_interval = Duration::from_millis(240);
 
     info!("SDL2 viewer window initialized on main thread");
 
@@ -148,8 +165,10 @@ pub fn run_viewer(
                     device_name,
                     width,
                     height,
+                    codec,
                 } => {
-                    let title = format!("Android Remote — {device_name}");
+                    let codec_tag = codec.to_ascii_uppercase();
+                    let title = format!("Android Remote — {device_name} [{codec_tag}]");
                     let _ = canvas.window_mut().set_title(&title);
                     if width > 0 && height > 0 {
                         video_w = width;
@@ -177,9 +196,24 @@ pub fn run_viewer(
                         ));
                     }
                 }
+                UiNotification::Reconnecting {
+                    attempt,
+                    delay_secs,
+                    reason,
+                } => {
+                    warn!(attempt, delay_secs, %reason, "remote session lost; reconnecting");
+                    left_down = false;
+                    pending_wheel_y = 0;
+                    pending_pinch_y = 0;
+                    let _ = canvas.window_mut().set_title(&format!(
+                        "Android Remote — Reconnecting (attempt {attempt}, retry in {delay_secs}s)..."
+                    ));
+                }
                 UiNotification::Disconnected(reason) => {
                     warn!(%reason, "remote session disconnected");
                     left_down = false;
+                    pending_wheel_y = 0;
+                    pending_pinch_y = 0;
                     let _ = canvas
                         .window_mut()
                         .set_title(&format!("Android Remote — Disconnected ({reason})"));
@@ -326,7 +360,12 @@ pub fn run_viewer(
                 }
 
                 Event::MouseWheel { y, .. } if !left_down && y != 0 => {
-                    pending_wheel_y = pending_wheel_y.saturating_add(y).clamp(-3, 3);
+                    let mods = sdl_context.keyboard().mod_state();
+                    if mods.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) {
+                        pending_pinch_y = pending_pinch_y.saturating_add(y).clamp(-3, 3);
+                    } else {
+                        pending_wheel_y = pending_wheel_y.saturating_add(y).clamp(-3, 3);
+                    }
                 }
 
                 Event::Window {
@@ -360,7 +399,25 @@ pub fn run_viewer(
             }
         }
 
-        // 3. Drain decoded frames and keep only the newest frame for lowest latency.
+        // Flush accumulated Ctrl+MouseWheel pinch-to-zoom notches with pacing matching Android's 180ms gesture.
+        if !left_down && pending_pinch_y != 0 && last_pinch_sent.elapsed() >= pinch_min_interval {
+            let pinch_y = pending_pinch_y;
+            pending_pinch_y = 0;
+            let (mx, my) = last_mouse_logical;
+            if let Some((nx, ny)) = normalize_coords(mx, my, logical_dst) {
+                last_pinch_sent = Instant::now();
+                for env in build_pinch_zoom_envelopes(nx, ny, pinch_y) {
+                    let _ = outbound_tx.try_send(env);
+                }
+            }
+        }
+
+        // 3. Drain incoming audio chunks on the main thread for SDL2 AudioQueue playback.
+        while let Ok(audio_ev) = audio_rx.try_recv() {
+            audio_player.handle_event(audio_ev);
+        }
+
+        // 4. Drain decoded frames and keep only the newest frame for lowest latency.
         let mut latest_frame: Option<DecodedFrame> = None;
         while let Ok(frame) = frame_rx.try_recv() {
             latest_frame = Some(frame);
