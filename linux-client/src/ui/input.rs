@@ -62,11 +62,15 @@ pub fn map_sdl_mod_to_android_meta(keymod: Mod) -> u32 {
     meta
 }
 
-/// Maps Alt+<key> shortcuts to Android GlobalAction commands.
+/// Maps desktop shortcuts (`Ctrl+Tab` for Recents, `Alt+<key>` for navigation/system actions)
+/// to Android GlobalAction commands.
 pub fn map_shortcut_to_global_action(
     keycode: Keycode,
     keymod: Mod,
 ) -> Option<pb::global_action::Type> {
+    if keycode == Keycode::Tab && keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) {
+        return Some(pb::global_action::Type::Recents);
+    }
     if !keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) {
         return None;
     }
@@ -241,6 +245,18 @@ mod tests {
         assert_eq!(
             map_shortcut_to_global_action(Keycode::R, Mod::LALTMOD),
             Some(pb::global_action::Type::Recents)
+        );
+        assert_eq!(
+            map_shortcut_to_global_action(Keycode::Tab, Mod::LCTRLMOD),
+            Some(pb::global_action::Type::Recents)
+        );
+        assert_eq!(
+            map_shortcut_to_global_action(Keycode::Tab, Mod::RCTRLMOD),
+            Some(pb::global_action::Type::Recents)
+        );
+        assert_eq!(
+            map_shortcut_to_global_action(Keycode::Tab, Mod::NOMOD),
+            None
         );
         assert_eq!(
             map_shortcut_to_global_action(Keycode::B, Mod::NOMOD),
