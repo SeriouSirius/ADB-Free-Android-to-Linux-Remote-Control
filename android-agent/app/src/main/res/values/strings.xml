@@ -6,4 +6,7 @@
     <string name="notification_channel_name">Remote Control Session</string>
     <string name="notification_title">Remote Screen Sharing Active</string>
     <string name="notification_action_stop">Stop</string>
+    <string name="notification_action_push_clipboard">Push Clipboard</string>
+    <string name="tile_push_clipboard_label">Push Clipboard</string>
+    <string name="ime_service_label">Android Remote Keyboard</string>
 </resources>

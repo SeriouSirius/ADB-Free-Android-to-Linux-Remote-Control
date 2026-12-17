@@ -1,3 +1,4 @@
+pub mod clipboard;
 pub mod protocol;
 pub mod session;
 pub mod transport;
@@ -14,7 +15,9 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+use crate::protocol::pb;
 use crate::session::SessionConfig;
+use crate::ui::input::InputConfig;
 use crate::video::{DecoderCommand, VideoCodec};
 
 /// ADB-Free Android-to-Linux Remote Control desktop viewer.
@@ -44,6 +47,10 @@ struct Args {
     /// Disable hardware video decoding (VA-API / NVDEC) and force software H.264/H.265 decoding.
     #[arg(long, default_value_t = false)]
     no_hwaccel: bool,
+
+    /// Disable bidirectional OS clipboard synchronization.
+    #[arg(long, default_value_t = false)]
+    no_clipboard: bool,
 }
 
 fn main() {
@@ -60,12 +67,14 @@ fn main() {
         target_bitrate_bps: args.bitrate,
         max_fps: args.fps,
         ping_interval: Duration::from_millis(args.ping_interval_ms),
+        enable_clipboard: !args.no_clipboard,
     };
 
-    // Bounded channels connecting Tokio -> Video Decoder Thread -> SDL2 Main Thread.
+    // Bounded channels connecting Tokio <-> Video Decoder Thread <-> SDL2 Main Thread.
     let (decoder_tx, decoder_rx) = bounded::<DecoderCommand>(6);
     let (frame_tx, frame_rx) = bounded(2);
     let (ui_tx, ui_rx) = bounded(16);
+    let (outbound_tx, outbound_rx) = mpsc::channel::<pb::Envelope>(128);
     let (keyframe_req_tx, keyframe_req_rx) = mpsc::channel::<()>(4);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -84,6 +93,7 @@ fn main() {
     // Spawn background Tokio runtime on its own OS thread, keeping OS main thread strictly for SDL2.
     let net_decoder_tx = decoder_tx.clone();
     let net_ui_tx = ui_tx.clone();
+    let net_outbound_tx = outbound_tx.clone();
     let net_handle = thread::Builder::new()
         .name("tokio-network".to_string())
         .spawn(move || {
@@ -97,6 +107,8 @@ fn main() {
                     session_cfg,
                     net_decoder_tx,
                     net_ui_tx,
+                    net_outbound_tx,
+                    outbound_rx,
                     keyframe_req_rx,
                     shutdown_rx,
                 )
@@ -110,7 +122,7 @@ fn main() {
 
     info!(%addr, "launching SDL2 viewer on main thread");
     let title = format!("Android Remote — Connecting to {addr}...");
-    if let Err(err) = ui::run_viewer(&title, frame_rx, ui_rx) {
+    if let Err(err) = ui::run_viewer(&title, frame_rx, ui_rx, outbound_tx, InputConfig::default()) {
         error!(%err, "SDL2 viewer exited with error");
     }
 

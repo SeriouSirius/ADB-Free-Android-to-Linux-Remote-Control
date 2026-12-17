@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -27,6 +28,10 @@ import com.androidlinuxremote.agent.MainActivity
 import com.androidlinuxremote.agent.R
 import com.androidlinuxremote.agent.capture.EncoderConfig
 import com.androidlinuxremote.agent.capture.ScreenEncoder
+import com.androidlinuxremote.agent.clipboard.ClipboardBridgeActivity
+import com.androidlinuxremote.agent.clipboard.ClipboardSyncManager
+import com.androidlinuxremote.agent.input.RemoteAccessibilityService
+import com.androidlinuxremote.agent.input.RemoteInputMethodService
 import com.androidlinuxremote.agent.proto.DisplayMetrics as ProtoDisplayMetrics
 import com.androidlinuxremote.agent.proto.Envelope
 import com.androidlinuxremote.agent.proto.Handshake
@@ -84,6 +89,15 @@ class RemoteControlService : Service() {
 
     private val displayManager by lazy {
         getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+    }
+
+    private val clipboardManager by lazy {
+        getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    }
+
+    private val primaryClipChangedListener = ClipboardManager.OnPrimaryClipChangedListener {
+        // On Android 8-9 (or when our app/bridge has focus on Android 10+), push automatically.
+        ClipboardSyncManager.readAndPushLocalClipboard(this, explicitTrigger = false)
     }
 
     private val projectionCallback = object : MediaProjection.Callback() {
@@ -188,6 +202,15 @@ class RemoteControlService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val pushClipboardIntent = Intent(this, ClipboardBridgeActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+        }
+        val pushClipboardPending = PendingIntent.getActivity(
+            this,
+            2,
+            pushClipboardIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
 
         val notification: Notification = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_view)
@@ -195,6 +218,11 @@ class RemoteControlService : Service() {
             .setContentText("Listening on TCP port $port (ADB-free)")
             .setOngoing(true)
             .setContentIntent(openAppPending)
+            .addAction(
+                android.R.drawable.ic_menu_share,
+                getString(R.string.notification_action_push_clipboard),
+                pushClipboardPending,
+            )
             .addAction(
                 android.R.drawable.ic_media_pause,
                 getString(R.string.notification_action_stop),
@@ -230,7 +258,9 @@ class RemoteControlService : Service() {
         val initial = readSystemDisplaySnapshot()
         lastSystemSnapshot = initial
         targetSnapshot = initial
+        RemoteAccessibilityService.instance?.updateDisplaySize(initial.width, initial.height)
         displayManager.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+        runCatching { clipboardManager.addPrimaryClipChangedListener(primaryClipChangedListener) }
 
         val encoder = ScreenEncoder(
             mediaProjection = projection,
@@ -281,6 +311,11 @@ class RemoteControlService : Service() {
             onRequestKeyframe = { encoder.requestKeyframe() },
         )
         activeSendQueue.set(sendQueue)
+        ClipboardSyncManager.attachSender { envelope ->
+            serviceScope.launch(Dispatchers.IO) {
+                runCatching { sendQueue.enqueueControl(Frame.fromEnvelope(envelope)) }
+            }
+        }
 
         // Start writer loop first so Handshake and config packets transmit immediately.
         val writerJob = launch(Dispatchers.IO) {
@@ -299,6 +334,7 @@ class RemoteControlService : Service() {
             val snap = readSystemDisplaySnapshot()
             lastSystemSnapshot = snap
             targetSnapshot = snap
+            RemoteAccessibilityService.instance?.updateDisplaySize(snap.width, snap.height)
 
             val initialBitrate = requestedBitrateBps.coerceAtMost(transport.capabilities.maxRecommendedBitrateBps)
             val initialFps = requestedFps.coerceAtMost(transport.capabilities.maxRecommendedFps)
@@ -318,7 +354,7 @@ class RemoteControlService : Service() {
                         .setHandshake(
                             Handshake.newBuilder()
                                 .setProtocolVersion(ProtocolConstants.PROTOCOL_VERSION)
-                                .setDeviceName("${Build.MANUFACTURER} ${Build.MODEL} (v0.1.2 api=${Build.VERSION.SDK_INT})".trim())
+                                .setDeviceName("${Build.MANUFACTURER} ${Build.MODEL} (v0.2.5 api=${Build.VERSION.SDK_INT})".trim())
                                 .setVideoWidth(encodedSize.width)
                                 .setVideoHeight(encodedSize.height)
                                 .setRotationDeg(snap.rotationDeg)
@@ -336,6 +372,7 @@ class RemoteControlService : Service() {
                 handleIncomingFrame(frame, sendQueue, encoder, transport)
             }
         } finally {
+            ClipboardSyncManager.detachSender()
             activeSendQueue.compareAndSet(sendQueue, null)
             rotationMonitorJob.cancel()
             sendQueue.close()
@@ -379,15 +416,36 @@ class RemoteControlService : Service() {
                             encoder.requestKeyframe()
                         }
                     }
-                    Envelope.PayloadCase.TOUCH,
-                    Envelope.PayloadCase.KEY,
-                    Envelope.PayloadCase.TEXT,
-                    Envelope.PayloadCase.GLOBAL_ACTION -> {
-                        Log.d(TAG, "Received input ${envelope.payloadCase} (Phase 2 injector pending)")
+                    Envelope.PayloadCase.TOUCH -> {
+                        val svc = RemoteAccessibilityService.instance
+                        if (svc != null) {
+                            svc.updateDisplaySize(targetSnapshot.width, targetSnapshot.height)
+                            svc.injectTouch(envelope.touch)
+                        } else {
+                            Log.w(TAG, "Ignoring TouchEvent: AccessibilityService not enabled")
+                        }
                     }
-                    Envelope.PayloadCase.CLIPBOARD_SYNC,
+                    Envelope.PayloadCase.KEY -> {
+                        val handledByIme = RemoteInputMethodService.instance?.injectKey(envelope.key) == true
+                        if (!handledByIme) {
+                            RemoteAccessibilityService.instance?.injectKey(envelope.key)
+                        }
+                    }
+                    Envelope.PayloadCase.TEXT -> {
+                        val handledByIme = RemoteInputMethodService.instance?.injectText(envelope.text.text) == true
+                        if (!handledByIme) {
+                            RemoteAccessibilityService.instance?.injectText(envelope.text)
+                        }
+                    }
+                    Envelope.PayloadCase.GLOBAL_ACTION -> {
+                        RemoteAccessibilityService.instance?.injectGlobalAction(envelope.globalAction)
+                    }
+                    Envelope.PayloadCase.CLIPBOARD_SYNC -> {
+                        val ack = ClipboardSyncManager.applyRemoteClipboard(this, envelope.clipboardSync)
+                        sendQueue.enqueueControl(Frame.fromEnvelope(ack))
+                    }
                     Envelope.PayloadCase.CLIPBOARD_ACK -> {
-                        Log.d(TAG, "Received clipboard ${envelope.payloadCase} (Phase 2 handler pending)")
+                        Log.d(TAG, "Received ClipboardAck seq=${envelope.clipboardAck.sequenceId}")
                     }
                     Envelope.PayloadCase.DISPLAY_METRICS,
                     Envelope.PayloadCase.PAYLOAD_NOT_SET,
@@ -423,6 +481,7 @@ class RemoteControlService : Service() {
             return
         }
         targetSnapshot = snapshot
+        RemoteAccessibilityService.instance?.updateDisplaySize(snapshot.width, snapshot.height)
         Log.i(
             TAG,
             "Display changed ($source): ${snapshot.width}x${snapshot.height} rot=${snapshot.rotationDeg}",
@@ -510,6 +569,8 @@ class RemoteControlService : Service() {
 
     private fun cleanup() {
         isRunning = false
+        ClipboardSyncManager.detachSender()
+        runCatching { clipboardManager.removePrimaryClipChangedListener(primaryClipChangedListener) }
         runCatching { displayManager.unregisterDisplayListener(displayListener) }
         acceptJob?.cancel()
         acceptJob = null

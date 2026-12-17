@@ -1,12 +1,22 @@
-use std::time::Duration;
+pub mod input;
+
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
+use sdl2::mouse::MouseButton;
 use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::Rect;
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::protocol::pb;
+use crate::ui::input::{
+    build_scroll_swipe_envelopes, clamp_coords_for_drag, make_global_action_envelope,
+    make_key_envelope, make_text_envelope, make_touch_envelope, map_sdl_keycode_to_android,
+    map_sdl_mod_to_android_meta, map_shortcut_to_global_action, InputConfig,
+};
 use crate::video::DecodedFrame;
 
 /// Control notifications sent from the Tokio session to the SDL2 main-thread viewer.
@@ -79,6 +89,8 @@ pub fn run_viewer(
     initial_title: &str,
     frame_rx: Receiver<DecodedFrame>,
     ui_rx: Receiver<UiNotification>,
+    outbound_tx: mpsc::Sender<pb::Envelope>,
+    input_cfg: InputConfig,
 ) -> Result<(), String> {
     // Enable linear/anisotropic texture filtering (default "0" is nearest-neighbor, which blurs/jags small UI text).
     if !sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "2") {
@@ -87,6 +99,8 @@ pub fn run_viewer(
 
     let sdl_context = sdl2::init()?;
     let video_subsystem = sdl_context.video()?;
+    // Enable UTF-8 SDL2 TextInput events for keyboard typing.
+    video_subsystem.text_input().start();
 
     let mut video_w: u32 = 540;
     let mut video_h: u32 = 960;
@@ -114,6 +128,15 @@ pub fn run_viewer(
 
     let mut event_pump = sdl_context.event_pump()?;
     let mut has_frame = false;
+
+    // Mouse / touch tracking state (pointer_id = 0).
+    let mut left_down = false;
+    let mut last_mouse_logical = (0i32, 0i32);
+    let mut last_move_sent = Instant::now() - Duration::from_secs(1);
+    let move_min_interval = Duration::from_millis(16);
+    let mut pending_wheel_y: i32 = 0;
+    let mut last_wheel_sent = Instant::now() - Duration::from_secs(1);
+    let wheel_min_interval = Duration::from_millis(90);
 
     info!("SDL2 viewer window initialized on main thread");
 
@@ -143,9 +166,20 @@ pub fn run_viewer(
                         video_w = width;
                         video_h = height;
                     }
+                    if left_down {
+                        left_down = false;
+                        let _ = outbound_tx.try_send(make_touch_envelope(
+                            pb::touch_event::Action::Cancel,
+                            0,
+                            0.5,
+                            0.5,
+                            0.0,
+                        ));
+                    }
                 }
                 UiNotification::Disconnected(reason) => {
                     warn!(%reason, "remote session disconnected");
+                    left_down = false;
                     let _ = canvas
                         .window_mut()
                         .set_title(&format!("Android Remote — Disconnected ({reason})"));
@@ -153,10 +187,15 @@ pub fn run_viewer(
             }
         }
 
+        // Compute logical destination rect for SDL2 mouse events (SDL2 reports mouse coords in logical window space).
+        let (logical_w, logical_h) = canvas.window().size();
+        let logical_dst = compute_video_rect(logical_w, logical_h, video_w, video_h);
+
         // 2. Pump SDL2 events on the OS main thread.
         for event in event_pump.poll_iter() {
             match event {
                 Event::Quit { .. } => break 'running,
+
                 Event::KeyDown {
                     keycode: Some(Keycode::Q),
                     keymod,
@@ -164,6 +203,132 @@ pub fn run_viewer(
                 } if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) => {
                     break 'running;
                 }
+
+                Event::KeyDown {
+                    keycode: Some(kc),
+                    keymod,
+                    repeat,
+                    ..
+                } => {
+                    if let Some(action) = map_shortcut_to_global_action(kc, keymod) {
+                        if !repeat {
+                            debug!(?action, "sending GlobalAction shortcut");
+                            let _ = outbound_tx.try_send(make_global_action_envelope(action));
+                        }
+                    } else if let Some(android_code) = map_sdl_keycode_to_android(kc, keymod) {
+                        let meta = map_sdl_mod_to_android_meta(keymod);
+                        let _ = outbound_tx.try_send(make_key_envelope(
+                            pb::key_event::Action::Down,
+                            android_code,
+                            meta,
+                        ));
+                    }
+                }
+
+                Event::KeyUp {
+                    keycode: Some(kc),
+                    keymod,
+                    ..
+                } => {
+                    if map_shortcut_to_global_action(kc, keymod).is_none() {
+                        if let Some(android_code) = map_sdl_keycode_to_android(kc, keymod) {
+                            let meta = map_sdl_mod_to_android_meta(keymod);
+                            let _ = outbound_tx.try_send(make_key_envelope(
+                                pb::key_event::Action::Up,
+                                android_code,
+                                meta,
+                            ));
+                        }
+                    }
+                }
+
+                Event::TextInput { text, .. } => {
+                    let mods = sdl_context.keyboard().mod_state();
+                    if !text.is_empty()
+                        && !mods.intersects(
+                            Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LALTMOD | Mod::RALTMOD | Mod::LGUIMOD | Mod::RGUIMOD,
+                        )
+                    {
+                        debug!(%text, "sending UTF-8 TextInput");
+                        let _ = outbound_tx.try_send(make_text_envelope(text));
+                    }
+                }
+
+                Event::MouseButtonDown {
+                    mouse_btn, x, y, ..
+                } => {
+                    last_mouse_logical = (x, y);
+                    match mouse_btn {
+                        MouseButton::Left => {
+                            if let Some((nx, ny)) = normalize_coords(x, y, logical_dst) {
+                                left_down = true;
+                                last_move_sent = Instant::now();
+                                let _ = outbound_tx.try_send(make_touch_envelope(
+                                    pb::touch_event::Action::Down,
+                                    0,
+                                    nx,
+                                    ny,
+                                    1.0,
+                                ));
+                            }
+                        }
+                        MouseButton::Right => {
+                            if let Some(action) = input_cfg.right_click_action {
+                                debug!(?action, "right-click -> GlobalAction");
+                                let _ = outbound_tx.try_send(make_global_action_envelope(action));
+                            }
+                        }
+                        MouseButton::Middle => {
+                            if let Some(action) = input_cfg.middle_click_action {
+                                debug!(?action, "middle-click -> GlobalAction");
+                                let _ = outbound_tx.try_send(make_global_action_envelope(action));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                Event::MouseMotion { x, y, .. } => {
+                    last_mouse_logical = (x, y);
+                    if left_down && last_move_sent.elapsed() >= move_min_interval {
+                        if let Some((nx, ny)) = clamp_coords_for_drag(x, y, logical_dst) {
+                            last_move_sent = Instant::now();
+                            let _ = outbound_tx.try_send(make_touch_envelope(
+                                pb::touch_event::Action::Move,
+                                0,
+                                nx,
+                                ny,
+                                1.0,
+                            ));
+                        }
+                    }
+                }
+
+                Event::MouseButtonUp {
+                    mouse_btn: MouseButton::Left,
+                    x,
+                    y,
+                    ..
+                } => {
+                    last_mouse_logical = (x, y);
+                    if left_down {
+                        left_down = false;
+                        if let Some((nx, ny)) = clamp_coords_for_drag(x, y, logical_dst) {
+                            let _ = outbound_tx.try_send(make_touch_envelope(
+                                pb::touch_event::Action::Up,
+                                0,
+                                nx,
+                                ny,
+                                0.0,
+                            ));
+                        }
+                    }
+                }
+
+                Event::MouseWheel { y, .. } if !left_down && y != 0 => {
+                    pending_wheel_y = pending_wheel_y.saturating_add(y).clamp(-3, 3);
+                }
+
                 Event::Window {
                     win_event: WindowEvent::Resized(w, h),
                     ..
@@ -178,6 +343,20 @@ pub fn run_viewer(
                     );
                 }
                 _ => {}
+            }
+        }
+
+        // Flush accumulated mouse-wheel notches at most once per wheel_min_interval so rapid
+        // scrolling never interrupts an in-flight Android Accessibility gesture.
+        if !left_down && pending_wheel_y != 0 && last_wheel_sent.elapsed() >= wheel_min_interval {
+            let wheel_y = pending_wheel_y;
+            pending_wheel_y = 0;
+            let (mx, my) = last_mouse_logical;
+            if let Some((nx, ny)) = normalize_coords(mx, my, logical_dst) {
+                last_wheel_sent = Instant::now();
+                for env in build_scroll_swipe_envelopes(nx, ny, wheel_y) {
+                    let _ = outbound_tx.try_send(env);
+                }
             }
         }
 
@@ -237,6 +416,7 @@ pub fn run_viewer(
         }
     }
 
+    video_subsystem.text_input().stop();
     Ok(())
 }
 
