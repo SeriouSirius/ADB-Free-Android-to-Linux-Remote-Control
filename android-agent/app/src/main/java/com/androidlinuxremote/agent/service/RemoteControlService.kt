@@ -354,7 +354,7 @@ class RemoteControlService : Service() {
                         .setHandshake(
                             Handshake.newBuilder()
                                 .setProtocolVersion(ProtocolConstants.PROTOCOL_VERSION)
-                                .setDeviceName("${Build.MANUFACTURER} ${Build.MODEL} (v0.2.5 api=${Build.VERSION.SDK_INT})".trim())
+                                .setDeviceName("${Build.MANUFACTURER} ${Build.MODEL} (v0.2.6 api=${Build.VERSION.SDK_INT})".trim())
                                 .setVideoWidth(encodedSize.width)
                                 .setVideoHeight(encodedSize.height)
                                 .setRotationDeg(snap.rotationDeg)

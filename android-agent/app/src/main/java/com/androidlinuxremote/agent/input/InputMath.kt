@@ -103,6 +103,27 @@ object InputMath {
         return if (end > start) currentText.substring(start, end) else ""
     }
 
+    /**
+     * Infers the contiguous substring removed by a Cut (`Ctrl+X`) operation by comparing
+     * [before] and [after] when a view does not report selection offsets.
+     */
+    fun extractCutDiff(before: String, after: String): String {
+        if (before.length <= after.length) return ""
+        var prefix = 0
+        while (prefix < after.length && before[prefix] == after[prefix]) {
+            prefix++
+        }
+        var suffix = 0
+        val maxSuffix = after.length - prefix
+        while (suffix < maxSuffix &&
+            before[before.length - 1 - suffix] == after[after.length - 1 - suffix]
+        ) {
+            suffix++
+        }
+        val cutEnd = before.length - suffix
+        return if (cutEnd > prefix) before.substring(prefix, cutEnd) else ""
+    }
+
     private fun normalizedSelection(len: Int, selStart: Int, selEnd: Int): Pair<Int, Int> {
         if (selStart < 0 || selEnd < 0) {
             return len to len

@@ -49,6 +49,14 @@ class RemoteAccessibilityService : AccessibilityService() {
     private var lastCommittedCursor: Int = -1
     private var lastSelectedAllNodeKey: String? = null
 
+    // Cached non-empty selection from TYPE_VIEW_TEXT_SELECTION_CHANGED for views/browsers that
+    // don't expose selection bounds directly on AccessibilityNodeInfo.
+    @Volatile
+    private var lastSelectionEventText: String = ""
+
+    @Volatile
+    private var lastSelectionEventTimeMs: Long = 0L
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -61,7 +69,20 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Driven by inbound wire control frames rather than UI events.
+        if (event == null) return
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED) {
+            val from = event.fromIndex
+            val to = event.toIndex
+            val joined = event.text.joinToString(separator = "") { it?.toString().orEmpty() }
+            val selected = InputMath.extractSelectedText(joined, from, to)
+            if (selected.isNotEmpty()) {
+                lastSelectionEventText = selected
+                lastSelectionEventTimeMs = System.currentTimeMillis()
+            } else if (from >= 0 && from == to) {
+                // Selection explicitly collapsed to a single caret.
+                lastSelectionEventText = ""
+            }
+        }
     }
 
     override fun onInterrupt() {
@@ -167,8 +188,25 @@ class RemoteAccessibilityService : AccessibilityService() {
                 }
             }
 
-            val node = findFocusedEditableNode() ?: return@post
+            val node = findFocusedEditableNode()
+                ?: if (ctrlHeld && keyCode == AndroidKeyEvent.KEYCODE_C) {
+                    findNodeWithTextSelection()
+                } else {
+                    null
+                }
+            if (node == null) {
+                // Even if a custom view (e.g., WebView) doesn't expose FOCUS_INPUT or node selection,
+                // honor fresh TYPE_VIEW_TEXT_SELECTION_CHANGED text on Ctrl+C.
+                if (ctrlHeld && keyCode == AndroidKeyEvent.KEYCODE_C) {
+                    val recent = readRecentSelectionEventText()
+                    if (recent.isNotEmpty()) {
+                        pushCopiedTextToLinux(recent)
+                    }
+                }
+                return@post
+            }
             try {
+                node.refresh()
                 if (ctrlHeld) {
                     handleCtrlShortcut(node, keyCode)
                     return@post
@@ -357,6 +395,48 @@ class RemoteAccessibilityService : AccessibilityService() {
             ?: rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
     }
 
+    private fun findNodeWithTextSelection(): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        var found: AccessibilityNodeInfo? = null
+        while (queue.isNotEmpty() && visited < 200) {
+            val current = queue.removeFirst()
+            visited++
+            val start = current.textSelectionStart
+            val end = current.textSelectionEnd
+            if (start >= 0 && end >= 0 && start != end && !current.text.isNullOrEmpty()) {
+                found = current
+                break
+            }
+            for (i in 0 until current.childCount) {
+                current.getChild(i)?.let { queue.add(it) }
+            }
+            if (current !== root) {
+                @Suppress("DEPRECATION")
+                current.recycle()
+            }
+        }
+        while (queue.isNotEmpty()) {
+            val leftover = queue.removeFirst()
+            if (leftover !== root && leftover !== found) {
+                @Suppress("DEPRECATION")
+                leftover.recycle()
+            }
+        }
+        if (found !== root) {
+            @Suppress("DEPRECATION")
+            root.recycle()
+        }
+        return found
+    }
+
+    private fun readRecentSelectionEventText(): String {
+        val ageMs = System.currentTimeMillis() - lastSelectionEventTimeMs
+        return if (ageMs in 0..30_000L) lastSelectionEventText else ""
+    }
+
     private fun readEffectiveNodeText(node: AccessibilityNodeInfo): String {
         if (node.isShowingHintText) {
             return ""
@@ -424,7 +504,8 @@ class RemoteAccessibilityService : AccessibilityService() {
                     fullText,
                     node.textSelectionStart,
                     node.textSelectionEnd,
-                ).ifEmpty { if (wasSelectedAll) fullText else "" }
+                ).ifEmpty { readRecentSelectionEventText() }
+                    .ifEmpty { if (wasSelectedAll) fullText else "" }
                 node.performAction(AccessibilityNodeInfo.ACTION_COPY)
                 pushCopiedTextToLinux(selected)
             }
@@ -434,9 +515,28 @@ class RemoteAccessibilityService : AccessibilityService() {
                     fullText,
                     node.textSelectionStart,
                     node.textSelectionEnd,
-                ).ifEmpty { if (wasSelectedAll) fullText else "" }
+                ).ifEmpty { readRecentSelectionEventText() }
+                    .ifEmpty { if (wasSelectedAll) fullText else "" }
                 node.performAction(AccessibilityNodeInfo.ACTION_CUT)
-                pushCopiedTextToLinux(selected)
+                if (selected.isNotEmpty()) {
+                    pushCopiedTextToLinux(selected)
+                } else {
+                    // Fallback: infer the cut substring by diffing beforeText vs afterText.
+                    mainHandler.postDelayed({
+                        val refreshed = findFocusedEditableNode() ?: return@postDelayed
+                        try {
+                            refreshed.refresh()
+                            val afterText = readEffectiveNodeText(refreshed)
+                            val cutDiff = InputMath.extractCutDiff(fullText, afterText)
+                            if (cutDiff.isNotEmpty()) {
+                                pushCopiedTextToLinux(cutDiff)
+                            }
+                        } finally {
+                            @Suppress("DEPRECATION")
+                            refreshed.recycle()
+                        }
+                    }, 80L)
+                }
             }
             AndroidKeyEvent.KEYCODE_V -> node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
         }

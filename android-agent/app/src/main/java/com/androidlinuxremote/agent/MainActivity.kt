@@ -199,10 +199,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (running) {
-            statusText.text = "Remote Server v0.2.5 Running (Port ${ProtocolConstants.DEFAULT_TCP_PORT})"
+            statusText.text = "Remote Server v0.2.6 Running (Port ${ProtocolConstants.DEFAULT_TCP_PORT})"
             toggleButton.text = "Stop Remote Sharing"
         } else {
-            statusText.text = "Remote Server v0.2.5 Stopped (ADB-Free)"
+            statusText.text = "Remote Server v0.2.6 Stopped (ADB-Free)"
             toggleButton.text = "Start Remote Sharing"
         }
     }
