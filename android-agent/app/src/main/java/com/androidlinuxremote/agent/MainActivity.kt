@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -13,6 +14,7 @@ import android.view.Gravity
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,12 +25,14 @@ import com.androidlinuxremote.agent.input.RemoteAccessibilityService
 import com.androidlinuxremote.agent.input.RemoteInputMethodService
 import com.androidlinuxremote.agent.protocol.ProtocolConstants
 import com.androidlinuxremote.agent.service.RemoteControlService
+import com.androidlinuxremote.agent.transport.TlsIdentity
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var statusText: TextView
+    private lateinit var pairingPinText: TextView
     private lateinit var accessibilityText: TextView
     private lateinit var imeText: TextView
     private lateinit var ipText: TextView
@@ -53,6 +57,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra(RemoteControlService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(RemoteControlService.EXTRA_RESULT_DATA, result.data)
                 putExtra(RemoteControlService.EXTRA_PORT, ProtocolConstants.DEFAULT_TCP_PORT)
+                putExtra(RemoteControlService.EXTRA_USE_TLS, true)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
             updateUi(running = true)
@@ -66,7 +71,7 @@ class MainActivity : AppCompatActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_HORIZONTAL
             setPadding(48, 48, 48, 48)
         }
 
@@ -74,10 +79,15 @@ class MainActivity : AppCompatActivity() {
             textSize = 18f
             gravity = Gravity.CENTER
         }
+        pairingPinText = TextView(this).apply {
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setPadding(0, 16, 0, 8)
+        }
         accessibilityText = TextView(this).apply {
             textSize = 14f
             gravity = Gravity.CENTER
-            setPadding(0, 14, 0, 4)
+            setPadding(0, 8, 0, 4)
         }
         imeText = TextView(this).apply {
             textSize = 14f
@@ -85,9 +95,9 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 4, 0, 12)
         }
         ipText = TextView(this).apply {
-            textSize = 14f
+            textSize = 13f
             gravity = Gravity.CENTER
-            setPadding(0, 8, 0, 24)
+            setPadding(0, 8, 0, 20)
         }
         toggleButton = Button(this).apply {
             setOnClickListener {
@@ -134,6 +144,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(statusText)
+        root.addView(pairingPinText)
         root.addView(accessibilityText)
         root.addView(imeText)
         root.addView(ipText)
@@ -142,12 +153,30 @@ class MainActivity : AppCompatActivity() {
         root.addView(imeSettingsButton)
         root.addView(switchImeButton)
         root.addView(pushClipboardButton)
-        setContentView(root)
+
+        val scroll = ScrollView(this).apply { addView(root) }
+        setContentView(scroll)
+
+        handleUsbAccessoryIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleUsbAccessoryIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
         updateUi(running = RemoteControlService.isRunning)
+    }
+
+    private fun handleUsbAccessoryIntent(intent: Intent?) {
+        if (intent?.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED && RemoteControlService.isRunning) {
+            val svcIntent = Intent(this, RemoteControlService::class.java).apply {
+                action = RemoteControlService.ACTION_ATTACH_USB
+            }
+            startService(svcIntent)
+        }
     }
 
     private fun startFlow() {
@@ -176,13 +205,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateUi(running: Boolean) {
+        val certInfo = runCatching { TlsIdentity.getOrCreateCertInfo() }.getOrNull()
+        val pin = RemoteControlService.currentPairingPin ?: certInfo?.pairingPin ?: "------"
+        val fpShort = (RemoteControlService.currentCertFingerprint ?: certInfo?.fingerprintColon)?.take(23) ?: ""
+        pairingPinText.text = "TLS Pairing PIN: $pin\nFP: $fpShort"
+
         val ips = findLocalIpv4Addresses()
-        val ipSummary = if (ips.isEmpty()) {
-            "No active IPv4 interface found"
+        val ipLines = if (ips.isEmpty()) {
+            "No active IPv4 interface (use USB Tethering or USB AOA)"
         } else {
-            ips.joinToString("\n") { "linux-client --host $it --port ${ProtocolConstants.DEFAULT_TCP_PORT}" }
+            ips.joinToString("\n") { "linux-client --host $it --pin $pin" }
         }
-        ipText.text = ipSummary
+        val errLine = RemoteControlService.lastError?.let { "\nLast error: $it" } ?: ""
+        ipText.text = "Auto-discover: linux-client --pin $pin\n$ipLines$errLine"
 
         val inputEnabled = RemoteAccessibilityService.instance != null
         accessibilityText.text = if (inputEnabled) {
@@ -195,14 +230,14 @@ class MainActivity : AppCompatActivity() {
         imeText.text = if (imeActive) {
             "Auto Clipboard Sync (Remote IME): ACTIVE"
         } else {
-            "Auto Clipboard Sync (Remote IME): INACTIVE (Ctrl+C auto-sync still active)"
+            "Auto Clipboard Sync (Remote IME): INACTIVE"
         }
 
         if (running) {
-            statusText.text = "Remote Server v0.2.6 Running (Port ${ProtocolConstants.DEFAULT_TCP_PORT})"
+            statusText.text = "Remote Server v0.3.2 Running (TLS + mDNS + USB, Port ${ProtocolConstants.DEFAULT_TCP_PORT})"
             toggleButton.text = "Stop Remote Sharing"
         } else {
-            statusText.text = "Remote Server v0.2.6 Stopped (ADB-Free)"
+            statusText.text = "Remote Server v0.3.2 Stopped (ADB-Free)"
             toggleButton.text = "Start Remote Sharing"
         }
     }

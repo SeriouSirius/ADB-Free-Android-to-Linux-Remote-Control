@@ -17,3 +17,7 @@ android-agent/.idea/
 
 # Test log
 test/
+
+# Others
+reference/
+.agent/

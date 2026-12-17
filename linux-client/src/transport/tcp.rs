@@ -7,7 +7,10 @@ use tokio::net::TcpStream;
 
 use crate::protocol::{read_frame as proto_read_frame, write_frame as proto_write_frame, Frame};
 
-use super::{Transport, TransportCapabilities, TransportError, TransportReader, TransportWriter};
+use super::{
+    SplitTransport, Transport, TransportCapabilities, TransportError, TransportReader,
+    TransportWriter,
+};
 
 /// Primary Wi-Fi / USB-Tethering TCP transport with `TCP_NODELAY` enabled.
 pub struct TcpTransport {
@@ -57,6 +60,17 @@ impl TcpTransport {
             },
             caps,
         )
+    }
+
+    pub fn into_split_boxed(self) -> SplitTransport {
+        let peer = self.peer_addr;
+        let (reader, writer, caps) = self.into_split();
+        SplitTransport {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            capabilities: caps,
+            label: format!("Plain-TCP({peer})"),
+        }
     }
 }
 

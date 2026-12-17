@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Sender, TrySendError};
@@ -8,16 +7,15 @@ use tracing::{debug, info, warn};
 use crate::clipboard::ClipboardBridge;
 use crate::protocol::{channel, pb, ping_flags, video_flags, Frame, PROTOCOL_VERSION};
 use crate::transport::priority_queue::{priority_channel, PrioritySender};
-use crate::transport::tcp::TcpTransport;
-use crate::transport::{TransportError, TransportReader};
+use crate::transport::{SplitTransport, TransportError};
 use crate::ui::UiNotification;
 use crate::video::{DecoderCommand, VideoCodec, VideoPacket};
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
-    pub addr: SocketAddr,
     pub target_bitrate_bps: u32,
     pub max_fps: u32,
+    pub control_only: bool,
     pub ping_interval: Duration,
     pub enable_clipboard: bool,
 }
@@ -40,8 +38,10 @@ pub fn build_request_keyframe_frame() -> Frame {
     Frame::from_envelope(&env).expect("StreamControl envelope is always small")
 }
 
-/// Runs the async networking session inside the background Tokio runtime.
-pub async fn run_tcp_session(
+/// Runs the async networking session over ANY transport (Wi-Fi TLS/TCP, Bluetooth RFCOMM,
+/// USB Tethering, or USB AOA) inside the background Tokio runtime.
+pub async fn run_session(
+    transport: SplitTransport,
     config: SessionConfig,
     decoder_tx: Sender<DecoderCommand>,
     ui_tx: Sender<UiNotification>,
@@ -50,9 +50,13 @@ pub async fn run_tcp_session(
     mut keyframe_req_rx: mpsc::Receiver<()>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), TransportError> {
-    info!(addr = %config.addr, "connecting to Android agent over TCP");
-    let transport = TcpTransport::connect(config.addr).await?;
-    let (mut reader, mut writer, caps) = transport.into_split();
+    let SplitTransport {
+        mut reader,
+        mut writer,
+        capabilities: caps,
+        label,
+    } = transport;
+    info!(transport = %label, ?caps, "starting remote control session");
 
     let (priority_tx, priority_rx) = priority_channel(128, 4);
 
@@ -63,7 +67,8 @@ pub async fn run_tcp_session(
         None
     };
 
-    // Send client Handshake + initial StreamControl (bitrate/fps capped by transport capabilities + keyframe).
+    // Send client Handshake + initial StreamControl (bitrate/fps automatically capped by transport
+    // capabilities; e.g., Bluetooth RFCOMM automatically throttles to 800 kbps / 10 fps or 0 fps).
     let client_handshake = pb::Envelope {
         payload: Some(pb::envelope::Payload::Handshake(pb::Handshake {
             protocol_version: PROTOCOL_VERSION,
@@ -78,13 +83,24 @@ pub async fn run_tcp_session(
         .send_control(Frame::from_envelope(&client_handshake)?)
         .await?;
 
+    let effective_fps = if config.control_only || !caps.supports_video {
+        0
+    } else {
+        config.max_fps.min(caps.max_recommended_fps)
+    };
+    let effective_bitrate = if effective_fps == 0 {
+        0
+    } else {
+        config
+            .target_bitrate_bps
+            .min(caps.max_recommended_bitrate_bps)
+    };
+
     let init_stream_ctrl = pb::Envelope {
         payload: Some(pb::envelope::Payload::StreamControl(pb::StreamControl {
-            target_bitrate_bps: config
-                .target_bitrate_bps
-                .min(caps.max_recommended_bitrate_bps),
-            max_fps: config.max_fps.min(caps.max_recommended_fps),
-            request_keyframe: true,
+            target_bitrate_bps: effective_bitrate,
+            max_fps: effective_fps,
+            request_keyframe: effective_fps > 0,
         })),
     };
     priority_tx
@@ -92,7 +108,7 @@ pub async fn run_tcp_session(
         .await?;
 
     // Spawn writer task (biased priority queue).
-    let writer_handle = tokio::spawn(async move { priority_rx.drive_writer(&mut writer).await });
+    let writer_handle = tokio::spawn(async move { priority_rx.drive_writer(writer.as_mut()).await });
 
     // Spawn heartbeat ping task.
     let ping_tx = priority_tx.clone();
@@ -358,6 +374,7 @@ async fn handle_envelope(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::tcp::TcpTransport;
     use crate::transport::Transport;
     use crossbeam_channel::bounded;
     use tokio::net::TcpListener;
@@ -448,22 +465,27 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let cfg = SessionConfig {
-            addr,
             target_bitrate_bps: 6_000_000,
             max_fps: 60,
+            control_only: false,
             ping_interval: Duration::from_secs(60),
             enable_clipboard: false,
         };
 
-        let client_task = tokio::spawn(run_tcp_session(
-            cfg,
-            decoder_tx,
-            ui_tx,
-            outbound_tx,
-            outbound_rx,
-            kf_rx,
-            shutdown_rx,
-        ));
+        let client_task = tokio::spawn(async move {
+            let transport = TcpTransport::connect(addr).await?.into_split_boxed();
+            run_session(
+                transport,
+                cfg,
+                decoder_tx,
+                ui_tx,
+                outbound_tx,
+                outbound_rx,
+                kf_rx,
+                shutdown_rx,
+            )
+            .await
+        });
 
         server.await.unwrap();
         let _ = shutdown_tx.send(true);
@@ -537,23 +559,28 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let cfg = SessionConfig {
-            addr,
             target_bitrate_bps: 16_000_000,
             max_fps: 60,
+            control_only: false,
             ping_interval: Duration::from_secs(60),
             enable_clipboard: false,
         };
 
         let client_tx = outbound_tx.clone();
-        let client_task = tokio::spawn(run_tcp_session(
-            cfg,
-            decoder_tx,
-            ui_tx,
-            outbound_tx,
-            outbound_rx,
-            kf_rx,
-            shutdown_rx,
-        ));
+        let client_task = tokio::spawn(async move {
+            let transport = TcpTransport::connect(addr).await?.into_split_boxed();
+            run_session(
+                transport,
+                cfg,
+                decoder_tx,
+                ui_tx,
+                outbound_tx,
+                outbound_rx,
+                kf_rx,
+                shutdown_rx,
+            )
+            .await
+        });
 
         // Concurrently flood 30 TouchEvents while the 200 KB video frame is arriving in pieces.
         for i in 0..30 {

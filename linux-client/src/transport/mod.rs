@@ -1,5 +1,8 @@
+pub mod mdns;
 pub mod priority_queue;
 pub mod tcp;
+pub mod tls;
+pub mod usb;
 
 use async_trait::async_trait;
 use thiserror::Error;
@@ -13,6 +16,15 @@ pub enum TransportError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("TLS / pairing error: {0}")]
+    Tls(String),
+
+    #[error("mDNS discovery error: {0}")]
+    Discovery(String),
+
+    #[error("USB transport error: {0}")]
+    Usb(String),
 
     #[error("transport closed")]
     Closed,
@@ -33,14 +45,14 @@ impl TransportCapabilities {
         supports_video: true,
     };
 
-    pub const BLUETOOTH_RFCOMM: Self = Self {
-        max_recommended_bitrate_bps: 800_000,
-        max_recommended_fps: 10,
+    pub const USB_AOA: Self = Self {
+        max_recommended_bitrate_bps: 30_000_000,
+        max_recommended_fps: 60,
         supports_video: true,
     };
 }
 
-/// Transport-agnostic async framing interface implemented by Wi-Fi TCP, Bluetooth RFCOMM, and USB.
+/// Transport-agnostic async framing interface implemented by Wi-Fi TCP/TLS and USB transports.
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn read_frame(&mut self) -> Result<Frame, TransportError>;
@@ -60,4 +72,12 @@ pub trait TransportReader: Send {
 pub trait TransportWriter: Send {
     async fn write_frame(&mut self, frame: &Frame) -> Result<(), TransportError>;
     async fn close(&mut self) -> Result<(), TransportError>;
+}
+
+/// Boxed full-duplex transport endpoints + capabilities consumed by the transport-agnostic session.
+pub struct SplitTransport {
+    pub reader: Box<dyn TransportReader>,
+    pub writer: Box<dyn TransportWriter>,
+    pub capabilities: TransportCapabilities,
+    pub label: String,
 }

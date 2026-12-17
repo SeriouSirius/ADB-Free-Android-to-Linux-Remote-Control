@@ -14,16 +14,16 @@ data class TransportCapabilities(
             supportsVideo = true,
         )
 
-        val BLUETOOTH_RFCOMM = TransportCapabilities(
-            maxRecommendedBitrateBps = 800_000,
-            maxRecommendedFps = 10,
+        val USB_AOA = TransportCapabilities(
+            maxRecommendedBitrateBps = 30_000_000,
+            maxRecommendedFps = 60,
             supportsVideo = true,
         )
     }
 }
 
 /**
- * Transport-agnostic framing interface implemented by Wi-Fi TCP, Bluetooth RFCOMM, and USB.
+ * Transport-agnostic framing interface implemented by Wi-Fi TCP/TLS and USB transports.
  */
 interface Transport {
     suspend fun readFrame(): Frame

@@ -37,9 +37,13 @@ import com.androidlinuxremote.agent.proto.Envelope
 import com.androidlinuxremote.agent.proto.Handshake
 import com.androidlinuxremote.agent.protocol.Frame
 import com.androidlinuxremote.agent.protocol.ProtocolConstants
+import com.androidlinuxremote.agent.transport.MdnsAdvertiser
 import com.androidlinuxremote.agent.transport.PrioritySendQueue
-import com.androidlinuxremote.agent.transport.TcpSocketTransport
 import com.androidlinuxremote.agent.transport.TcpTransportServer
+import com.androidlinuxremote.agent.transport.TlsIdentity
+import com.androidlinuxremote.agent.transport.Transport
+import com.androidlinuxremote.agent.transport.TransportCapabilities
+import com.androidlinuxremote.agent.transport.UsbAccessoryTransport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,17 +65,23 @@ private data class DisplaySnapshot(
 )
 
 /**
- * ForegroundService managing the [MediaProjection] lifecycle, display rotation detection,
- * H.264 [ScreenEncoder], and active remote client sessions.
+ * ForegroundService managing [MediaProjection], display rotation detection, H.264 [ScreenEncoder],
+ * mDNS (`NsdManager`), TLS pairing, and transport-agnostic sessions across Wi-Fi TLS/TCP,
+ * Bluetooth RFCOMM, and USB AOA.
  */
 class RemoteControlService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val encoderMutex = Mutex()
+    private val sessionMutex = Mutex()
+
     private var mediaProjection: MediaProjection? = null
     private var screenEncoder: ScreenEncoder? = null
     private var tcpServer: TcpTransportServer? = null
-    private var acceptJob: Job? = null
+    private var mdnsAdvertiser: MdnsAdvertiser? = null
+
+    private var tcpAcceptJob: Job? = null
+    private var usbSessionJob: Job? = null
 
     private val activeSendQueue = AtomicReference<PrioritySendQueue?>(null)
 
@@ -87,6 +97,12 @@ class RemoteControlService : Service() {
     @Volatile
     private var requestedFps: Int = 60
 
+    @Volatile
+    private var videoStreamingPaused: Boolean = false
+
+    @Volatile
+    private var activeTransportCaps: TransportCapabilities = TransportCapabilities.WIFI_LAN
+
     private val displayManager by lazy {
         getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
     }
@@ -96,7 +112,6 @@ class RemoteControlService : Service() {
     }
 
     private val primaryClipChangedListener = ClipboardManager.OnPrimaryClipChangedListener {
-        // On Android 8-9 (or when our app/bridge has focus on Android 10+), push automatically.
         ClipboardSyncManager.readAndPushLocalClipboard(this, explicitTrigger = false)
     }
 
@@ -156,6 +171,7 @@ class RemoteControlService : Service() {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
                 val port = intent.getIntExtra(EXTRA_PORT, ProtocolConstants.DEFAULT_TCP_PORT)
+                val useTls = intent.getBooleanExtra(EXTRA_USE_TLS, true)
 
                 if (resultCode != Activity.RESULT_OK || resultData == null) {
                     Log.e(TAG, "Missing MediaProjection permission result")
@@ -164,8 +180,12 @@ class RemoteControlService : Service() {
                 }
 
                 // Foreground service MUST be active with mediaProjection type BEFORE calling getMediaProjection().
-                promoteToForeground(port)
-                startRemoteServer(resultCode, resultData, port)
+                promoteToForeground(port, useTls)
+                startRemoteServer(resultCode, resultData, port, useTls)
+                return START_NOT_STICKY
+            }
+            ACTION_ATTACH_USB -> {
+                tryStartUsbAoaSession()
                 return START_NOT_STICKY
             }
         }
@@ -178,7 +198,7 @@ class RemoteControlService : Service() {
         super.onDestroy()
     }
 
-    private fun promoteToForeground(port: Int) {
+    private fun promoteToForeground(port: Int, useTls: Boolean) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             NOTIFICATION_CHANNEL_ID,
@@ -212,10 +232,11 @@ class RemoteControlService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val modeLabel = if (useTls) "TLS+mDNS" else "TCP+mDNS"
         val notification: Notification = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentTitle(getString(R.string.notification_title))
-            .setContentText("Listening on TCP port $port (ADB-free)")
+            .setContentText("Port $port ($modeLabel) • ADB-free")
             .setOngoing(true)
             .setContentIntent(openAppPending)
             .addAction(
@@ -241,7 +262,7 @@ class RemoteControlService : Service() {
         }
     }
 
-    private fun startRemoteServer(resultCode: Int, resultData: Intent, port: Int) {
+    private fun startRemoteServer(resultCode: Int, resultData: Intent, port: Int, useTls: Boolean) {
         cleanup()
 
         val projectionManager =
@@ -271,26 +292,49 @@ class RemoteControlService : Service() {
         )
         screenEncoder = encoder
 
-        acceptJob = serviceScope.launch(Dispatchers.IO) {
-            val server = TcpTransportServer(port)
+        // 1. Prepare TLS Keystore identity (when TLS is enabled).
+        val (sslContext, certInfo) = if (useTls) {
+            runCatching { TlsIdentity.getOrCreateSslContext() }
+                .onFailure { Log.e(TAG, "TLS Keystore init failed; falling back to plain TCP", it) }
+                .getOrNull() ?: (null to null)
+        } else {
+            null to null
+        }
+        currentPairingPin = certInfo?.pairingPin
+        currentCertFingerprint = certInfo?.fingerprintColon
+        tlsActive = sslContext != null
+
+        // 2. Advertise `_androidremote._tcp.` via NsdManager for zero-IP LAN auto-discovery.
+        val advertiser = MdnsAdvertiser(this)
+        advertiser.start(
+            port = port,
+            tlsEnabled = sslContext != null,
+            certFingerprintPrefix = certInfo?.fingerprintHex?.take(12),
+        )
+        mdnsAdvertiser = advertiser
+
+        // 3. Start TCP/TLS accept loop.
+        tcpAcceptJob = serviceScope.launch(Dispatchers.IO) {
+            val server = TcpTransportServer(port, sslContext)
             tcpServer = server
             isRunning = true
-            Log.i(TAG, "TCP remote control server listening on port $port")
+            Log.i(TAG, "TCP server listening on port $port (tls=${server.tlsEnabled})")
 
             try {
                 while (isActive) {
-                    val transport = server.accept()
-                    Log.i(TAG, "Accepted Linux client TCP connection")
-                    try {
-                        handleClientSession(transport, encoder)
+                    val transport = try {
+                        server.accept()
                     } catch (e: Exception) {
-                        Log.w(TAG, "Client session ended: ${e.message}")
-                    } finally {
-                        encoderMutex.withLock {
-                            encoder.stopEncoderOnly()
+                        if (isActive) {
+                            lastError = "TLS/TCP accept failed: ${e.javaClass.simpleName}: ${e.message}"
+                            Log.w(TAG, lastError!!, e)
+                            delay(200)
                         }
-                        transport.close()
+                        continue
                     }
+                    lastError = null
+                    Log.i(TAG, "Accepted Linux client TCP connection (tls=${server.tlsEnabled})")
+                    runSerializedSession(transport, encoder)
                 }
             } catch (e: Exception) {
                 if (isActive) {
@@ -298,12 +342,43 @@ class RemoteControlService : Service() {
                 }
             }
         }
+
+        // 4. If USB AOA accessory is already attached, open it too.
+        tryStartUsbAoaSession()
+    }
+
+    private fun tryStartUsbAoaSession() {
+        val encoder = screenEncoder ?: return
+        val usbTransport = UsbAccessoryTransport.tryOpenAttached(this) ?: return
+        usbSessionJob?.cancel()
+        usbSessionJob = serviceScope.launch(Dispatchers.IO) {
+            Log.i(TAG, "Starting USB AOA session")
+            runSerializedSession(usbTransport, encoder)
+        }
+    }
+
+    private suspend fun runSerializedSession(transport: Transport, encoder: ScreenEncoder) {
+        sessionMutex.withLock {
+            try {
+                handleClientSession(transport, encoder)
+            } catch (e: Exception) {
+                Log.w(TAG, "Client session ended: ${e.message}")
+            } finally {
+                encoderMutex.withLock {
+                    encoder.stopEncoderOnly()
+                }
+                transport.close()
+            }
+        }
     }
 
     private suspend fun handleClientSession(
-        transport: TcpSocketTransport,
+        transport: Transport,
         encoder: ScreenEncoder,
     ) = coroutineScope {
+        activeTransportCaps = transport.capabilities
+        videoStreamingPaused = !transport.capabilities.supportsVideo
+
         val sendQueue = PrioritySendQueue(
             controlCapacity = 64,
             videoCapacity = 4,
@@ -317,12 +392,10 @@ class RemoteControlService : Service() {
             }
         }
 
-        // Start writer loop first so Handshake and config packets transmit immediately.
         val writerJob = launch(Dispatchers.IO) {
             sendQueue.driveWriter(transport)
         }
 
-        // Lightweight fallback monitor in case an OEM ROM skips DisplayListener / onConfigurationChanged.
         val rotationMonitorJob = launch(Dispatchers.Default) {
             while (isActive) {
                 delay(500)
@@ -336,25 +409,23 @@ class RemoteControlService : Service() {
             targetSnapshot = snap
             RemoteAccessibilityService.instance?.updateDisplaySize(snap.width, snap.height)
 
-            val initialBitrate = requestedBitrateBps.coerceAtMost(transport.capabilities.maxRecommendedBitrateBps)
-            val initialFps = requestedFps.coerceAtMost(transport.capabilities.maxRecommendedFps)
-            val config = EncoderConfig(
-                width = snap.width,
-                height = snap.height,
-                densityDpi = snap.densityDpi,
-                bitrateBps = initialBitrate,
-                fps = initialFps,
-            )
+            val isLowBandwidth = transport.capabilities.maxRecommendedBitrateBps <= 1_000_000
+            requestedBitrateBps = if (isLowBandwidth) {
+                transport.capabilities.maxRecommendedBitrateBps
+            } else {
+                16_000_000.coerceAtMost(transport.capabilities.maxRecommendedBitrateBps)
+            }
+            requestedFps = transport.capabilities.maxRecommendedFps
 
-            // Configure encoder at native resolution and emit Handshake with exact encoded dimensions
-            // before any H.264 frames begin flowing.
+            val config = buildEncoderConfig(snap, transport.capabilities)
+
             encoderMutex.withLock {
                 encoder.start(config) { encodedSize ->
                     val handshake = Envelope.newBuilder()
                         .setHandshake(
                             Handshake.newBuilder()
                                 .setProtocolVersion(ProtocolConstants.PROTOCOL_VERSION)
-                                .setDeviceName("${Build.MANUFACTURER} ${Build.MODEL} (v0.2.6 api=${Build.VERSION.SDK_INT})".trim())
+                                .setDeviceName("${Build.MANUFACTURER} ${Build.MODEL} (v0.3.2 api=${Build.VERSION.SDK_INT})".trim())
                                 .setVideoWidth(encodedSize.width)
                                 .setVideoHeight(encodedSize.height)
                                 .setRotationDeg(snap.rotationDeg)
@@ -366,7 +437,6 @@ class RemoteControlService : Service() {
                 }
             }
 
-            // Read incoming frames from Linux client until disconnect.
             while (isActive) {
                 val frame = transport.readFrame()
                 handleIncomingFrame(frame, sendQueue, encoder, transport)
@@ -380,11 +450,26 @@ class RemoteControlService : Service() {
         }
     }
 
+    private fun buildEncoderConfig(
+        snap: DisplaySnapshot,
+        caps: TransportCapabilities,
+    ): EncoderConfig {
+        val isBluetoothLike = caps.maxRecommendedBitrateBps <= 1_000_000
+        return EncoderConfig(
+            width = snap.width,
+            height = snap.height,
+            densityDpi = snap.densityDpi,
+            bitrateBps = requestedBitrateBps.coerceAtMost(caps.maxRecommendedBitrateBps),
+            fps = requestedFps.coerceIn(1, caps.maxRecommendedFps),
+            maxShortEdge = if (isBluetoothLike) 480 else 0,
+        )
+    }
+
     private suspend fun handleIncomingFrame(
         frame: Frame,
         sendQueue: PrioritySendQueue,
         encoder: ScreenEncoder,
-        transport: TcpSocketTransport,
+        transport: Transport,
     ) {
         when (frame.channel) {
             ProtocolConstants.CHANNEL_PING_PONG -> {
@@ -403,6 +488,15 @@ class RemoteControlService : Service() {
                     }
                     Envelope.PayloadCase.STREAM_CONTROL -> {
                         val sc = envelope.streamControl
+                        // Support `--control-only` (max_fps == 0 and target_bitrate_bps == 0 and !request_keyframe).
+                        if (sc.maxFps == 0 && sc.targetBitrateBps == 0 && !sc.requestKeyframe) {
+                            Log.i(TAG, "Client requested control+clipboard only mode (video paused)")
+                            videoStreamingPaused = true
+                            encoderMutex.withLock {
+                                encoder.stopEncoderOnly()
+                            }
+                            return
+                        }
                         if (sc.targetBitrateBps > 0) {
                             requestedBitrateBps = sc.targetBitrateBps.coerceAtMost(
                                 transport.capabilities.maxRecommendedBitrateBps
@@ -411,8 +505,15 @@ class RemoteControlService : Service() {
                         }
                         if (sc.maxFps > 0) {
                             requestedFps = sc.maxFps.coerceAtMost(transport.capabilities.maxRecommendedFps)
+                            if (videoStreamingPaused) {
+                                videoStreamingPaused = false
+                                val cfg = buildEncoderConfig(targetSnapshot, transport.capabilities)
+                                encoderMutex.withLock {
+                                    encoder.start(cfg)
+                                }
+                            }
                         }
-                        if (sc.requestKeyframe) {
+                        if (sc.requestKeyframe && !videoStreamingPaused) {
                             encoder.requestKeyframe()
                         }
                     }
@@ -487,6 +588,8 @@ class RemoteControlService : Service() {
             "Display changed ($source): ${snapshot.width}x${snapshot.height} rot=${snapshot.rotationDeg}",
         )
 
+        if (videoStreamingPaused) return
+
         serviceScope.launch(Dispatchers.IO) {
             encoderMutex.withLock {
                 val encoder = screenEncoder ?: return@withLock
@@ -497,15 +600,7 @@ class RemoteControlService : Service() {
                     return@withLock
                 }
 
-                val updatedCfg = prevCfg.copy(
-                    width = latest.width,
-                    height = latest.height,
-                    densityDpi = latest.densityDpi,
-                    bitrateBps = requestedBitrateBps,
-                    fps = requestedFps,
-                )
-
-                // Stop old encoder FIRST, send DisplayMetrics with exact encoded dims, then start new encoder.
+                val updatedCfg = buildEncoderConfig(latest, activeTransportCaps)
                 encoder.start(updatedCfg) { encodedSize ->
                     val metricsEnv = Envelope.newBuilder()
                         .setDisplayMetrics(
@@ -572,8 +667,12 @@ class RemoteControlService : Service() {
         ClipboardSyncManager.detachSender()
         runCatching { clipboardManager.removePrimaryClipChangedListener(primaryClipChangedListener) }
         runCatching { displayManager.unregisterDisplayListener(displayListener) }
-        acceptJob?.cancel()
-        acceptJob = null
+        mdnsAdvertiser?.stop()
+        mdnsAdvertiser = null
+        tcpAcceptJob?.cancel()
+        tcpAcceptJob = null
+        usbSessionJob?.cancel()
+        usbSessionJob = null
         activeSendQueue.getAndSet(null)?.close()
         screenEncoder?.release()
         screenEncoder = null
@@ -591,12 +690,30 @@ class RemoteControlService : Service() {
 
         const val ACTION_START = "com.androidlinuxremote.agent.action.START"
         const val ACTION_STOP = "com.androidlinuxremote.agent.action.STOP"
+        const val ACTION_ATTACH_USB = "com.androidlinuxremote.agent.action.ATTACH_USB"
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
         const val EXTRA_PORT = "extra_port"
+        const val EXTRA_USE_TLS = "extra_use_tls"
 
         @Volatile
         var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var tlsActive: Boolean = false
+            private set
+
+        @Volatile
+        var currentPairingPin: String? = null
+            private set
+
+        @Volatile
+        var currentCertFingerprint: String? = null
+            private set
+
+        @Volatile
+        var lastError: String? = null
             private set
     }
 }

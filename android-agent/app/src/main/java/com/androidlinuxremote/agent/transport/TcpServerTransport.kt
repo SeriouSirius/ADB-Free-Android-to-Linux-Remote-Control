@@ -12,9 +12,12 @@ import java.io.DataInputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
 
 /**
- * Primary Wi-Fi / USB-Tethering TCP transport over an accepted [Socket] with `TCP_NODELAY` enabled.
+ * Primary Wi-Fi / USB-Tethering TCP (or TLS-over-TCP) transport with `TCP_NODELAY` enabled.
  */
 class TcpSocketTransport(
     private val socket: Socket,
@@ -48,19 +51,44 @@ class TcpSocketTransport(
 }
 
 /**
- * TCP listener that accepts incoming Linux client sessions on the configured port.
+ * TCP listener that accepts incoming Linux client sessions (wrapped in TLS via `SSLServerSocket`
+ * when [sslContext] is supplied).
  */
 class TcpTransportServer(
     val port: Int,
+    sslContext: SSLContext? = null,
 ) {
-    private val serverSocket = ServerSocket().apply {
-        reuseAddress = true
-        bind(InetSocketAddress(port))
+    val tlsEnabled: Boolean = sslContext != null
+
+    private val serverSocket: ServerSocket = if (sslContext != null) {
+        (sslContext.serverSocketFactory.createServerSocket() as SSLServerSocket).apply {
+            reuseAddress = true
+            val preferred = supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }
+            if (preferred.isNotEmpty()) {
+                enabledProtocols = preferred.toTypedArray()
+            }
+            bind(InetSocketAddress(port))
+        }
+    } else {
+        ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(port))
+        }
     }
 
     suspend fun accept(): TcpSocketTransport = withContext(Dispatchers.IO) {
         val client = serverSocket.accept()
-        TcpSocketTransport(client)
+        try {
+            client.tcpNoDelay = true
+            if (client is SSLSocket) {
+                client.useClientMode = false
+                client.startHandshake()
+            }
+            TcpSocketTransport(client)
+        } catch (e: Exception) {
+            runCatching { client.close() }
+            throw e
+        }
     }
 
     fun close() {
